@@ -36,10 +36,16 @@ and keeps features out of its core.
 
 ```bash
 npm ci --ignore-scripts
-npm run build
+node rtx/scripts/hydrate-release-model-data.mjs
+npm run build:offline
 node rtx/scripts/pack-rtx.mjs --rtx-version 0.0.0-dev --out /tmp/rtx
 node rtx/test/smoke.mjs /tmp/rtx --expect-version 0.0.0-dev
 ```
+
+Use `build:offline` after the hydrate script, not `npm run build`. `npm run build` regenerates the
+model data from the live models.dev catalog, so the same commit builds differently from day to day
+and upstream tests written for the release-day catalog fail on an older tag. The hydrate script
+takes the data upstream published with the same pi version instead.
 
 The packed folder is the whole product: pi's bundled CLI, its assets and docs, and the four runtime
 packages it loads from `node_modules`. It has no native parts, so one package serves every platform.

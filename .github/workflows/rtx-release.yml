@@ -42,8 +42,13 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
+      # Not `npm run build`: that regenerates model data from the live models.dev catalog, so the
+      # same commit would build differently from day to day (see the script).
+      - name: Use the model data of the upstream release
+        run: node rtx/scripts/hydrate-release-model-data.mjs
+
       - name: Build
-        run: npm run build
+        run: npm run build:offline
 
       - name: Package rtx
         env:
