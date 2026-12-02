@@ -54,8 +54,15 @@ It needs Node 22.19 or later; the RealTimeX desktop app runs it on its own Node.
 The smoke test runs the packed CLI against a fake model server in an isolated home folder. It checks
 what the desktop app relies on. Add a check there whenever the app starts to depend on something new.
 
-`rtx CI` builds and packs on Linux, runs the smoke test on Linux, macOS and Windows, and runs
-upstream's coding-agent tests.
+`rtx CI` builds and packs on Linux, runs the smoke test on Linux and Windows, and runs upstream's
+coding-agent tests. macOS is not in CI yet (its runner did not start in this repository), so before
+a release download the `rtx-package` artifact of the CI run and run the smoke test on a Mac:
+
+```bash
+gh run download <run id> --repo therealtimex/rtx -n rtx-package -D /tmp/rtx-ci
+tar -xzf /tmp/rtx-ci/realtimex-rtx-0.0.0-ci.tgz -C /tmp/rtx-ci
+node rtx/test/smoke.mjs /tmp/rtx-ci/package --expect-version 0.0.0-ci
+```
 
 ## Versions and releases
 
