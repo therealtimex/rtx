@@ -1,0 +1,34 @@
+name: rtx upstream check
+
+# A weekly reminder: fails when upstream pi has a release newer than the one `realtimex` is built on.
+# It changes nothing. To take the release, run rtx/scripts/sync-upstream.sh (see rtx/README.md).
+# Scheduled runs use the default branch, which must be `realtimex`.
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: packages/coding-agent/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Compare with the newest upstream release
+        run: |
+          base="v$(node -p "require('./packages/coding-agent/package.json').version")"
+          newest=$(git ls-remote --tags --sort=-v:refname https://github.com/earendil-works/pi.git 'v*.*.*' \
+            | grep -v '\^{}' | head -1 | sed 's#.*refs/tags/##')
+          echo "rtx is built on pi $base; the newest upstream release is $newest." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$base" != "$newest" ]; then
+            echo "To take it: rtx/scripts/sync-upstream.sh $newest" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
