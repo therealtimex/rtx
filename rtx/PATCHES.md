@@ -8,7 +8,7 @@ Add the row in the same pull request as the patch, and remove it when the patch 
 
 | File | What changes | Why packaging or an extension cannot do it | Added in |
 |---|---|---|---|
-| (none) | | | |
+| `packages/coding-agent/src/extensions/rtx-run-settled/index.ts` (new) and one entry in `packages/coding-agent/src/extensions/index.ts` | A hidden inline extension appends a `custom` entry `rtx-run-settled` (`{ aborted }`) to the session when `agent_settled` fires, so the session file shows that the run is over and nothing will retry it | An extension file in `rtx/` loads only when the host passes it, and the desktop app needs the entry on every launch (Cloud, Local, Ollama); the bundle only includes code under `src/`, and `builtInExtensions` is the one list every launch loads | rtx 1.0.0 (RealTimeX app #3672) |
 
 To verify the table against the code, compare `realtimex` with the upstream release it is based on:
 

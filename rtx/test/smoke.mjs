@@ -4,7 +4,8 @@
 // Runs the packed CLI against a fake OpenAI-compatible server in an isolated home folder and checks
 // what the RealTimeX desktop app relies on: the rebrand, an OpenAI-compatible Cloud and Local
 // provider from models.json, exactly one request when the server fails, a loaded extension, the
-// session file shape, and a session file the host names.
+// session file shape, a session file the host names, and the `rtx-run-settled` entry that marks the
+// end of a run, also after a retry delayed by a slow extension.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
 
@@ -52,7 +53,8 @@ const server = createServer((request, response) => {
 			parsed = undefined;
 		}
 		requests.push({ url: request.url, authorization: request.headers.authorization, body: parsed });
-		if (serverMode === "fail") {
+		if (serverMode === "fail" || serverMode === "fail-once") {
+			if (serverMode === "fail-once") serverMode = "ok";
 			response.writeHead(500, { "content-type": "application/json" });
 			response.end(JSON.stringify({ error: { message: "boom", code: "server_error" } }));
 			return;
@@ -94,6 +96,20 @@ function readSession(file) {
 		.split("\n")
 		.filter(Boolean)
 		.map((line) => JSON.parse(line));
+}
+
+function settledEntries(entries) {
+	return entries.filter((entry) => entry.type === "custom" && entry.customType === "rtx-run-settled");
+}
+
+function newSessionFile(dir, before) {
+	const added = readdirSync(dir).filter((name) => name.endsWith(".jsonl") && !before.includes(name));
+	return added.length === 1 ? join(dir, added[0]) : undefined;
+}
+
+function sleepExtension(file, ms) {
+	// A slow end-of-run handler, as a user's extension may have: rtx decides to retry only after it.
+	return `let slept = false;\nmodule.exports = function slowEndExtension(pi) {\n\tpi.on("agent_end", async () => {\n\t\tif (slept) return;\n\t\tslept = true;\n\t\tawait new Promise((done) => setTimeout(done, ${ms}));\n\t\trequire("node:fs").writeFileSync(${JSON.stringify(file)}, "slept");\n\t});\n};\n`;
 }
 
 function completedTurns(entries) {
@@ -225,6 +241,12 @@ async function main() {
 		check("the finished turn is an assistant message with stopReason stop", text === "Hello from the fake server.", {
 			types: entries.map((entry) => entry.type),
 		});
+		const settled = settledEntries(entries);
+		check(
+			"the run ends with one rtx-run-settled entry after the turn",
+			settled.length === 1 && entries.at(-1) === settled[0] && settled[0].data?.aborted === false,
+			{ types: entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.type) },
+		);
 	}
 
 	result = await run(["--provider", "realtimex-local", "--model", "local-model", "-p", "Say hi"], env, project);
@@ -239,6 +261,7 @@ async function main() {
 	);
 
 	serverMode = "fail";
+	let before = readdirSync(sessionsDir);
 	result = await run([...cloud, "-p", "Say hi"], env, project);
 	sent = requests.splice(0);
 	check("a failing server gets exactly one request", result.code !== 0 && sent.length === 1, {
@@ -246,6 +269,59 @@ async function main() {
 		requests: sent.length,
 	});
 	serverMode = "ok";
+	let sessionFile = newSessionFile(sessionsDir, before);
+	let entries = sessionFile ? readSession(sessionFile) : [];
+	check(
+		"a failed turn is an error message followed by one rtx-run-settled entry",
+		entries.at(-2)?.message?.stopReason === "error" &&
+			settledEntries(entries).length === 1 &&
+			entries.at(-1)?.customType === "rtx-run-settled",
+		{ types: entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.type) },
+	);
+
+	// Retries on, as for a Local model, and an extension whose end-of-run handler takes 6 s. rtx
+	// writes the retry's omission only after that handler, so the run must not count as settled
+	// before the retried answer.
+	const retryAgentDir = join(work, "agent-retry");
+	const retrySessionsDir = join(work, "sessions-retry");
+	const slept = join(work, "slow-extension-slept");
+	for (const dir of [join(retryAgentDir, "extensions"), retrySessionsDir]) mkdirSync(dir, { recursive: true });
+	writeFileSync(join(retryAgentDir, "models.json"), readFileSync(join(agentDir, "models.json")));
+	writeFileSync(
+		join(retryAgentDir, "settings.json"),
+		JSON.stringify({
+			defaultProvider: "realtimex-local",
+			defaultModel: "local-model",
+			defaultThinkingLevel: "off",
+			retry: { enabled: true, maxRetries: 2, baseDelayMs: 10, provider: { maxRetries: 0 } },
+			compaction: { enabled: false },
+		}),
+	);
+	writeFileSync(join(retryAgentDir, "extensions", "slow-end.js"), sleepExtension(slept, 6000));
+	serverMode = "fail-once";
+	result = await run(
+		["--provider", "realtimex-local", "--model", "local-model", "-p", "Say hi"],
+		{ ...env, RTX_CODING_AGENT_DIR: retryAgentDir, RTX_CODING_AGENT_SESSION_DIR: retrySessionsDir },
+		project,
+	);
+	sent = requests.splice(0);
+	serverMode = "ok";
+	sessionFile = newSessionFile(retrySessionsDir, []);
+	entries = sessionFile ? readSession(sessionFile) : [];
+	const kinds = entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.type);
+	const errorAt = kinds.indexOf("error");
+	const stopAt = kinds.indexOf("stop");
+	check(
+		"a retried error after a slow extension settles once, after the retried answer",
+		result.code === 0 &&
+			sent.length === 2 &&
+			existsSync(slept) &&
+			errorAt >= 0 &&
+			stopAt > errorAt &&
+			settledEntries(entries).length === 1 &&
+			kinds.at(-1) === "rtx-run-settled",
+		{ code: result.code, requests: sent.length, kinds },
+	);
 
 	result = await run(
 		[...cloud, "-p", "Say hi"],
