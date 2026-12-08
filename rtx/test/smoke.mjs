@@ -5,11 +5,14 @@
 // what the RealTimeX desktop app relies on: the rebrand, an OpenAI-compatible Cloud and Local
 // provider from models.json, exactly one request when the server fails, a loaded extension, the
 // session file shape, a session file the host names, and the `rtx-run-settled` entry that marks the
-// end of a run, also after a retry delayed by a slow extension.
+// end of a run, also after a retry delayed by a slow extension. It also checks each RealTimeX
+// customization listed in rtx/CUSTOMIZATIONS.md: rtx's own first sentence, no `<docs>` block, and, in
+// a real terminal, that /bug, /share, /login and /changelog are not offered, do nothing, and are not
+// suggested after an error or a crash. The terminal checks need python3 and do not run on Windows.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -53,6 +56,12 @@ const server = createServer((request, response) => {
 			parsed = undefined;
 		}
 		requests.push({ url: request.url, authorization: request.headers.authorization, body: parsed });
+		if (serverMode === "bad-request") {
+			// Not retryable, so rtx shows it as a final error turn.
+			response.writeHead(400, { "content-type": "application/json" });
+			response.end(JSON.stringify({ error: { message: "bad request", code: "invalid_request_error" } }));
+			return;
+		}
 		if (serverMode === "fail" || serverMode === "fail-once") {
 			if (serverMode === "fail-once") serverMode = "ok";
 			response.writeHead(500, { "content-type": "application/json" });
@@ -116,6 +125,103 @@ function completedTurns(entries) {
 	return entries.filter(
 		(entry) => entry.type === "message" && entry.message?.role === "assistant" && entry.message.stopReason === "stop",
 	);
+}
+
+// The first sentence of rtx's system prompt (rtx/CUSTOMIZATIONS.md, "System prompt").
+const RTX_FIRST_SENTENCE =
+	"You are rtx, the RealTimeX coding agent. Help users inspect files, run commands, and modify code.";
+// The commands rtx turns off, with the description upstream pi shows for each in the command list.
+const COMMANDS_OFF = [
+	{ name: "bug", prefix: "/bu", description: "Report a bug" },
+	{ name: "share", prefix: "/sha", description: "Share session" },
+	{ name: "login", prefix: "/logi", description: "Configure provider authentication" },
+	{ name: "changelog", prefix: "/chang", description: "Show changelog entries" },
+];
+
+function systemPromptOf(request) {
+	const first = request?.body?.messages?.[0];
+	if (!first || (first.role !== "system" && first.role !== "developer")) return undefined;
+	if (typeof first.content === "string") return first.content;
+	return Array.isArray(first.content) ? first.content.map((part) => part.text ?? "").join("") : undefined;
+}
+
+function userTexts(request) {
+	return (request?.body?.messages ?? [])
+		.filter((message) => message.role === "user")
+		.map((message) =>
+			typeof message.content === "string"
+				? message.content
+				: (message.content ?? []).map((part) => part.text ?? "").join(""),
+		);
+}
+
+// Drives the interactive TUI in a pseudo-terminal. Each step sends keys, then reads the screen output
+// for `wait` seconds, or until `until` (a regular expression) matches the step's output, at most
+// `timeout` seconds. Returns each step's output with terminal escape codes removed.
+const PTY_DRIVER = String.raw`
+import fcntl, json, os, pty, re, select, signal, struct, sys, termios, time
+cfg = json.loads(sys.stdin.read())
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 60, 200, 0, 0))
+    os.chdir(cfg["cwd"])
+    os.execve(cfg["argv"][0], cfg["argv"], cfg["env"])
+ansi = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]")
+results = []
+for step in cfg["steps"]:
+    if "send" in step:
+        os.write(fd, step["send"].encode())
+    raw = bytearray()
+    pattern = re.compile(step["until"]) if "until" in step else None
+    end = time.time() + (step.get("timeout", 30) if pattern else step.get("wait", 1))
+    while time.time() < end:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if fd in ready:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                data = b""
+            if not data:
+                break
+            raw.extend(data)
+        if pattern and pattern.search(ansi.sub("", raw.decode("utf-8", "replace"))):
+            time.sleep(step.get("settle", 0.5))
+            break
+    text = ansi.sub("", raw.decode("utf-8", "replace"))
+    results.append({"label": step.get("label", ""), "text": text, "matched": bool(pattern and pattern.search(text))})
+try:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+except OSError:
+    pass
+sys.stdout.write(json.dumps(results))
+`;
+
+function canDriveTerminal() {
+	if (process.platform === "win32") return false;
+	return spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
+}
+
+function runTui(args, env, cwd, steps) {
+	return new Promise((done) => {
+		const child = spawn("python3", ["-c", PTY_DRIVER], { stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		child.on("close", () => {
+			try {
+				done(Object.fromEntries(JSON.parse(stdout).map((step) => [step.label, step])));
+			} catch {
+				done({ error: stderr || stdout });
+			}
+		});
+		child.stdin.end(JSON.stringify({ argv: [process.execPath, cli, ...args], env, cwd, steps }));
+	});
 }
 
 async function main() {
@@ -213,9 +319,21 @@ async function main() {
 		head: result.stdout.slice(0, 120),
 	});
 
+	const packed = JSON.parse(readFileSync(join(rtxDir, "package.json"), "utf8"));
+	check("the package turns rtx's source customizations on", packed.rtx?.customizations === true, packed.rtx);
+
 	result = await run([...cloud, "-p", "Say hi"], env, project);
 	let sent = requests.splice(0);
 	check("Cloud provider answers", result.code === 0 && result.stdout === "Hello from the fake server.", result);
+	const prompt = systemPromptOf(sent[0]) ?? "";
+	check("the system prompt opens with rtx's own first sentence", prompt.startsWith(RTX_FIRST_SENTENCE), {
+		head: prompt.slice(0, 160),
+	});
+	check(
+		"the system prompt has no <docs> block and does not point to pi's documentation",
+		prompt.length > 0 && !prompt.includes("<docs>") && !/Pi documentation|pi docs/i.test(prompt),
+		{ docsAt: prompt.indexOf("<docs>") },
+	);
 	check(
 		"Cloud request goes to /chat/completions with the key and max_completion_tokens",
 		sent.length === 1 &&
@@ -343,10 +461,95 @@ async function main() {
 		result,
 	);
 
+	if (canDriveTerminal()) {
+		await terminalChecks({ env, agentDir, project });
+	} else if (process.platform === "win32") {
+		console.log("skip the terminal checks (no pseudo-terminal on Windows)");
+	} else {
+		check("python3 is available for the terminal checks", false);
+	}
+
 	server.close();
 	rmSync(work, { recursive: true, force: true });
 	console.log(`\n${passed} passed, ${failures.length} failed`);
 	process.exit(failures.length === 0 ? 0 : 1);
+}
+
+async function terminalChecks({ env, agentDir, project }) {
+	// A crash recorded by an earlier run: the next start tells the person about it.
+	writeFileSync(
+		join(agentDir, "crashes.json"),
+		JSON.stringify([
+			{
+				timestamp: new Date().toISOString(),
+				version: "0.0.0",
+				kind: "uncaught_exception",
+				message: "smoke test crash",
+				stack: null,
+				sessionFile: null,
+				cwd: project,
+			},
+		]),
+	);
+	const backspaces = (text) => "\x7f".repeat(text.length);
+	const steps = [{ label: "start", until: "crashed on", timeout: 60, settle: 2 }];
+	for (const command of COMMANDS_OFF) {
+		steps.push({ label: `list ${command.name}`, send: command.prefix, wait: 1.5 });
+		steps.push({ label: `clear ${command.name}`, send: backspaces(command.prefix), wait: 0.5 });
+	}
+	for (const command of COMMANDS_OFF) {
+		steps.push({ label: `run ${command.name}`, send: `/${command.name}\r`, wait: 2 });
+	}
+	steps.push({ label: "prompt", send: "Say hi\r", until: "Hello from the fake server", timeout: 30, settle: 1 });
+	steps.push({ label: "set error", wait: 0.2 });
+	steps.push({ label: "error turn", send: "Fail now\r", until: "bad request", timeout: 30, settle: 2 });
+
+	requests.splice(0);
+	// The server fails from the second prompt on; runTui sends the steps in order, so switch the mode
+	// once the first answer has arrived.
+	const watcher = setInterval(() => {
+		if (requests.length >= 1) serverMode = "bad-request";
+	}, 50);
+	const tui = await runTui([], { ...env, COLUMNS: "200", LINES: "60" }, project, steps);
+	clearInterval(watcher);
+	serverMode = "ok";
+	const sent = requests.splice(0);
+	if (tui.error) {
+		check("the interactive terminal runs", false, tui.error.slice(0, 400));
+		return;
+	}
+	check("the interactive terminal starts", tui.start?.matched === true, tui.start?.text.slice(-400));
+
+	const startText = tui.start?.text ?? "";
+	check(
+		"the crash notice at start does not suggest /bug",
+		/crashed on/.test(startText) && !startText.includes("/bug"),
+		startText.slice(startText.indexOf("crashed") - 20, startText.indexOf("crashed") + 200),
+	);
+
+	for (const command of COMMANDS_OFF) {
+		const listed = tui[`list ${command.name}`]?.text ?? "";
+		check(`/${command.name} is not offered in the command list`, !listed.includes(command.description), {
+			typed: command.prefix,
+			screen: listed.slice(-300),
+		});
+	}
+	const ranCommands = COMMANDS_OFF.map((command) => tui[`run ${command.name}`]?.text ?? "").join("\n");
+	check(
+		"/bug, /share, /login and /changelog do nothing",
+		!/What's New|No changelog entries|Pi developers|Bug report|GitHub CLI|gist|Radius|Sign in with|No login methods/i.test(ranCommands) &&
+			!sent.some((request) => userTexts(request).some((text) => COMMANDS_OFF.some((c) => text.includes(`/${c.name}`)))) &&
+			tui.prompt?.matched === true &&
+			userTexts(sent[0]).at(-1) === "Say hi",
+		{ requests: sent.map((request) => userTexts(request).at(-1)), screen: ranCommands.slice(-600) },
+	);
+
+	const errorText = tui["error turn"]?.text ?? "";
+	check(
+		"an error turn does not suggest /bug",
+		tui["error turn"]?.matched === true && !errorText.includes("/bug"),
+		errorText.slice(-500),
+	);
 }
 
 main().catch((error) => {
