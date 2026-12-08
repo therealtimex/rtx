@@ -1,4 +1,4 @@
-// RealTimeX addition (rtx/PATCHES.md). Not part of upstream pi.
+// RealTimeX addition (rtx/CUSTOMIZATIONS.md). Not part of upstream pi.
 //
 // Records in the session file that a run is over: no automatic retry, recovery retry, compaction
 // retry or queued message will continue it. pi announces this moment only as the in-process

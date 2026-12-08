@@ -1,0 +1,129 @@
+# Customizations
+
+Every way rtx differs from upstream pi is listed here, so that an upstream sync cannot overwrite or
+drop one without somebody noticing. Files under `rtx/` and `.github/workflows/rtx-*.yml` are ours and
+are not customizations of upstream.
+
+RealTimeX customizations stay in this fork. We do not send them upstream.
+
+## Rules
+
+- **Where a change goes.** Use the first of these that can carry it (see `README.md`): packaging, then
+  an extension, then a source patch. Among forms that work, prefer the one that fails loudly on a
+  later sync (a merge conflict, a failing check) over one that silently stops working.
+- **One switch.** Source patches that change what pi does are off unless the shipped `package.json`
+  has `"rtx": { "customizations": true }`. `rtx/scripts/pack-rtx.mjs` writes it. Without it, as in
+  this repository's own build and upstream's tests, pi behaves exactly as upstream. The switch and the
+  texts live in `packages/coding-agent/src/rtx/customizations.ts`; upstream files only call into it,
+  each call marked `RealTimeX (rtx/CUSTOMIZATIONS.md)`.
+- **Every row has a check.** Each customization names the `rtx/test/smoke.mjs` check that proves it
+  on the packed package. Add the row, the check and the change in the same pull request, and remove
+  all three together.
+- **Automatic.** `node rtx/scripts/check-customizations.mjs` (run by `rtx CI`) fails when a file
+  changed from upstream has no row under "Source patches", or a row names a file that no longer
+  differs. By hand:
+
+  ```bash
+  git diff --stat v<upstream version> realtimex -- . ':!rtx' ':!.github/workflows/rtx-*.yml'
+  ```
+
+## After an upstream sync
+
+1. Resolve conflicts. A conflict in a file listed below is one of our patches: keep upstream's change
+   and put the patch back as the row describes.
+2. Run `node rtx/scripts/check-customizations.mjs`.
+3. Build, pack and run `rtx/test/smoke.mjs` (CI does it on Linux and Windows; run it by hand on a Mac,
+   see `README.md`). Every check must pass. A check that fails after a clean merge means upstream
+   moved the code a patch depends on: find the new place and patch it there.
+4. Read upstream's `packages/coding-agent/CHANGELOG.md` for the release against "What the app relies
+   on from upstream" below.
+
+## Packaging
+
+Written by `rtx/scripts/pack-rtx.mjs` into the shipped `package.json`. No upstream file changes.
+
+| What | Where | Why | Check after a sync (`rtx/test/smoke.mjs`) |
+|---|---|---|---|
+| The name `rtx`, the `rtx` command, the `~/.rtx` folder, and the env names `RTX_CODING_AGENT_DIR` and `RTX_CODING_AGENT_SESSION_DIR` | `piConfig: { name: "rtx", configDir: ".rtx" }`, `bin.rtx` | pi reads `piConfig` at run time and derives the folder and env names from it, so the rebrand needs no source change | "help names the command rtx"; "the agent folder comes from RTX_CODING_AGENT_DIR, not PI_CODING_AGENT_DIR" |
+| rtx's own version, and the pi release it is built on | `version`, `rtx.upstream` | rtx has its own version line; the app logs both | "--version is \<version\>" (with `--expect-version`) |
+| The switch for the source patches | `rtx.customizations: true` | Keeps upstream behaviour, and upstream's tests, unchanged in this repository's own build | "the package turns rtx's source customizations on" |
+| What the package holds: the bundled CLI and its assets, `docs`, `examples`, `schemas`, the four runtime packages, `LICENSE`, a short `README.md`; no `CHANGELOG.md` | `COPIED_FOLDERS`, `RUNTIME_PACKAGES` | One platform-neutral package for the app. Without upstream's changelog, rtx shows no "What's New" after an update | "Cloud provider answers"; "the extension loaded and saw the turn end" (needs `jiti`) |
+
+## Extensions
+
+None yet in `rtx/`. An extension there loads only when the host passes it. A built-in that must load
+on every launch is a source patch (see `rtx-run-settled` below).
+
+## Source patches
+
+| What | Where | Why packaging or an extension cannot do it | Check after a sync (`rtx/test/smoke.mjs`) | Added in |
+|---|---|---|---|---|
+| The switch and the texts of the patches below | `packages/coding-agent/src/rtx/customizations.ts` (new) | Shared by the patches; one place to read what rtx changes | "the package turns rtx's source customizations on" | rtx 1.1.0 (app #3740) |
+| A hidden inline extension appends a `custom` entry `rtx-run-settled` (`{ aborted }`) to the session when `agent_settled` fires, so the session file shows that the run is over and nothing will retry it | `packages/coding-agent/src/extensions/rtx-run-settled/index.ts` (new) and one entry in `packages/coding-agent/src/extensions/index.ts` | An extension file in `rtx/` loads only when the host passes it, and the app needs the entry on every launch; the bundle only includes code under `src/`, and `builtInExtensions` is the one list every launch loads. Not behind the switch: an extra `custom` entry changes nothing the model sees | "the run ends with one rtx-run-settled entry after the turn"; "a failed turn is an error message followed by one rtx-run-settled entry"; "a retried error after a slow extension settles once, after the retried answer" | rtx 1.0.0 (app #3672) |
+| The system prompt opens with "You are rtx, the RealTimeX coding agent. Help users inspect files, run commands, and modify code." and has no `<docs>` block (the docs stay in the package) | `packages/coding-agent/src/core/system-prompt.ts` | An extension can only rewrite the finished prompt text in `before_agent_start`, which stops working without notice when upstream rewords a sentence; the patch conflicts instead. Asked its name, rtx answered "pi" until the first sentence named rtx (measured, app #3740) | "the system prompt opens with rtx's own first sentence"; "the system prompt has no \<docs\> block and does not point to pi's documentation" | rtx 1.1.0 (app #3740) |
+| `/bug`, `/share`, `/login` and `/changelog` are not in the command list | `packages/coding-agent/src/core/slash-commands.ts` | Built-in commands are a fixed list; extensions can add commands, not remove them | "/bug is not offered in the command list" (and `/share`, `/login`, `/changelog`); "the command list shows /logout, which rtx keeps" | rtx 1.1.0 (app #3740) |
+| Those four commands do nothing when typed, with or without arguments, and are not sent to the model. No `/bug` line after an error turn, at a crash (fatal error or uncaught exception), or in the next start's crash notice. `/logout` with nothing stored does not mention `/login` | `packages/coding-agent/src/modes/interactive/interactive-mode.ts` | The editor's command handling and these texts are inside the interactive mode, which extensions cannot change | "/bug, /share, /login and /changelog do nothing"; "an error turn does not suggest /bug"; "a crash does not suggest /bug"; "the crash notice at start does not suggest /bug"; "/logout does not mention /login" | rtx 1.1.0 (app #3740) |
+| The model list's hint does not say "Use /login to add providers" | `packages/coding-agent/src/modes/interactive/components/model-selector.ts` | Fixed text in the component | "the model list hint does not suggest /login" | rtx 1.1.0 (app #3740) |
+| Settings have no "Session share destination" (it only served `/share`) | `packages/coding-agent/src/modes/interactive/components/settings-selector.ts` | Fixed list in the component | "settings have no /share destination" | rtx 1.1.0 (app #3740) |
+| With no usable key, the help says rtx gets its providers from the RealTimeX app, not "Use /login" | `packages/coding-agent/src/core/auth-guidance.ts` | Fixed text | "with no key, the provider help does not suggest /login" | rtx 1.1.0 (app #3740) |
+
+## What the app relies on from upstream
+
+The RealTimeX desktop app starts rtx and follows it through these. A sync that changes one of them
+needs a change in the app as well, so check each against the upstream changelog.
+
+- **The rebrand through `piConfig`** in `package.json`, read at run time (see Packaging).
+- **`PI_OFFLINE=1`**: no version check, no model catalog refresh, no tool download, and no start-up
+  contact with pi.dev. The app sets it on every launch, and its launcher file sets it for a run by
+  hand.
+- **`settings.json`** in the agent folder: `defaultProvider`, `defaultModel`, `defaultThinkingLevel`,
+  `quietStartup`, `retry` (`enabled`, `maxRetries`, `provider.maxRetries`), and `compaction`
+  (`enabled`, and `modelOverrides` per model with `reserveTokens` and `keepRecentTokens`).
+- **`models.json`** in the agent folder: `providers.<id>` with `baseUrl`, `api: "openai-completions"`,
+  `apiKey` as an environment reference (`"${NAME}"`), `compat` (`supportsStore`,
+  `supportsDeveloperRole`, `supportsUsageInStreaming`, `supportsReasoningEffort`, `maxTokensField`,
+  `thinkingFormat`), `headers`, and `models[]` (`id`, `name`, `reasoning`, `input`, `contextWindow`,
+  `maxTokens`, `compat`). A `User-Agent` in a provider's `headers` replaces pi's default
+  (`pi/<version> (…)`); the app uses this to name the client rtx.
+- **Extensions** in `<agent folder>/extensions/`, CommonJS, loaded through `jiti`; the events
+  `turn_start`, `turn_end`, `after_provider_response`, `tool_execution_start` and `agent_settled`;
+  `pi.appendEntry` and `pi.registerEntryRenderer`. `builtInExtensions` loads inline entries on every
+  launch.
+- **`trust.json`** in the agent folder for project-trust decisions (the app links it per account).
+- **Command-line options**: `--provider`, `--model`, `--session <path>` (new session at a path the
+  app names), `--session-id <id>` (resume by the header id, looked up in
+  `RTX_CODING_AGENT_SESSION_DIR`), `-p`, `--version`, `--`.
+- **The session file**: JSON lines; a header `{ type: "session", id, cwd, … }`; `message` entries
+  with `message.role`, `message.content[]` blocks (`text`) and `message.stopReason` (`stop` and
+  `length` end a turn, `error` fails it); `custom` entries with `customType` and `data`.
+  Read by `frontend/src/electron/features/pty/providers/rtx.cjs` in the app.
+- **`ensureTool()`** (`utils/tools-manager.ts`) looks for `fd` and `rg` in `<agent folder>/bin`, then
+  on `PATH`, and under `PI_OFFLINE` never downloads. The bash tool's `PATH` starts with
+  `<agent folder>/bin`. The app ships both tools and puts them where rtx finds them.
+
+## Never rename
+
+These stay as upstream names them, so that extensions, settings and upstream's docs keep working:
+
+- `PI_*` environment variables, such as `PI_OFFLINE` and `PI_TRUE_COLOR` (only the agent and session
+  folder variables follow the app name).
+- Import names for extensions: `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`,
+  `@earendil-works/pi-tui`, `@earendil-works/pi-agent-core`.
+- Theme ids and setting keys.
+- Names of upstream services and their providers, such as Radius, pi.dev and OpenCode.
+
+## Known leftovers
+
+Texts that still name pi or the turned-off commands, kept on purpose (app #3740) or out of reach in
+rtx as the app runs it:
+
+- The shipped `docs/` and `examples/` (41 of 44 docs files say "Pi"), technical names, and texts in
+  commands a person types: one settings text ("Pi's drawn cursor"), the tmux hint ("Pi works best with
+  csi-u"), "restart pi" after `/trust`, and the hidden Earendil announcement.
+- The skill-collision warning (by decision, app #3740 item 12).
+- `/login` named in places rtx does not reach as the app runs it: re-authentication messages for an
+  OAuth login (`core/agent-session.ts`), MCP server sign-in (`extensions/mcp/`), the llama.cpp
+  extension's setup notice, and the empty logout selector (`components/oauth-selector.ts`).
+- `PI_SHARE_VIEWER_URL` in `rtx --help` (it names `/share`).
+- Requests that rtx makes itself, not to a model (version check, tool download, catalog refresh), send
+  `pi/<version>` as User-Agent. All are off under `PI_OFFLINE`.

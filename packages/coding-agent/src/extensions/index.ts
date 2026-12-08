@@ -12,6 +12,6 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
 	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
 	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
-	// RealTimeX (rtx/PATCHES.md): inline, so it loads on every launch, also with --no-extensions.
+	// RealTimeX (rtx/CUSTOMIZATIONS.md): inline, so it loads on every launch, also with --no-extensions.
 	{ name: "rtx-run-settled", factory: rtxRunSettledExtension, hidden: true },
 ];

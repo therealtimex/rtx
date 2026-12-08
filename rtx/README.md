@@ -5,7 +5,9 @@ rtx is the RealtimeX Agent: a coding agent for the terminal. This repository is 
 small and recorded set of RealTimeX additions.
 
 Everything RealTimeX owns lives in this `rtx/` folder and in the `.github/workflows/rtx-*.yml` files.
-The rest of the repository is upstream pi, unchanged unless `PATCHES.md` says otherwise.
+The rest of the repository is upstream pi, unchanged unless `CUSTOMIZATIONS.md` says otherwise.
+`CUSTOMIZATIONS.md` lists every way rtx differs from pi: packaging, extensions and source patches,
+each with the smoke check that proves it, plus what the RealTimeX app relies on from upstream.
 
 ## Branches
 
@@ -26,8 +28,12 @@ Use the first place in this list that can carry the change:
    rebrand needs no source change.
 2. **An extension** in this `rtx/` folder. pi's extension API covers tools, commands, providers, UI
    and lifecycle events. Files we add never conflict with upstream.
-3. **A source patch**, only when 1 and 2 cannot do it. Keep it small and add a row to `PATCHES.md`
-   in the same pull request.
+3. **A source patch**, only when 1 and 2 cannot do it. Keep it small, put it behind the
+   `rtx.customizations` switch when it changes what pi does, and add a row to `CUSTOMIZATIONS.md`
+   and a check to `rtx/test/smoke.mjs` in the same pull request.
+
+Among forms that work, prefer the one that fails loudly on a later sync (a merge conflict, a failing
+check) over one that silently stops working.
 
 Do not plan on sending changes upstream: pi closes pull requests from new contributors by default
 and keeps features out of its core.
@@ -40,6 +46,7 @@ node rtx/scripts/hydrate-release-model-data.mjs
 npm run build:offline
 node rtx/scripts/pack-rtx.mjs --rtx-version 0.0.0-dev --out /tmp/rtx
 node rtx/test/smoke.mjs /tmp/rtx --expect-version 0.0.0-dev
+node rtx/scripts/check-customizations.mjs
 ```
 
 Use `build:offline` after the hydrate script, not `npm run build`. `npm run build` regenerates the
@@ -52,7 +59,9 @@ packages it loads from `node_modules`. It has no native parts, so one package se
 It needs Node 22.19 or later; the RealTimeX desktop app runs it on its own Node.
 
 The smoke test runs the packed CLI against a fake model server in an isolated home folder. It checks
-what the desktop app relies on. Add a check there whenever the app starts to depend on something new.
+what the desktop app relies on and every customization in `CUSTOMIZATIONS.md`; the interactive checks
+run rtx in a pseudo-terminal through `python3` (Linux and macOS; skipped on Windows). Add a check there
+whenever the app starts to depend on something new.
 
 `rtx CI` builds and packs on Linux, runs the smoke test on Linux and Windows, and runs upstream's
 coding-agent tests. macOS is not in CI yet (its runner did not start in this repository), so before
@@ -92,9 +101,10 @@ rtx/scripts/sync-upstream.sh v1.8.0
 ```
 
 It pushes the upstream tag, merges it into a new `sync/pi-v1.8.0` branch and opens a pull request
-into `realtimex`. Then:
+into `realtimex`. Then follow "After an upstream sync" in `CUSTOMIZATIONS.md`, and:
 
-1. Resolve conflicts, if any. With no rows in `PATCHES.md` there are none.
+1. Resolve conflicts, if any. Each one is in a file listed under "Source patches" in
+   `CUSTOMIZATIONS.md`.
 2. Check `rtx/scripts/pack-rtx.mjs` still lists the runtime packages upstream allows
    (`allowedExternalPackages` in `scripts/build-coding-agent-bundle.mjs`).
 3. Wait for `rtx CI` to pass, then merge with a merge commit (never squash: the upstream history
