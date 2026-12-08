@@ -83,7 +83,9 @@ export function rtxGuardAutocomplete(provider: AutocompleteProvider): Autocomple
 			provider.triggerCharacters = characters;
 		},
 		getSuggestions(lines, cursorLine, cursorCol, options) {
-			if (rtxIsCommandOffText((lines[cursorLine] ?? "").slice(0, cursorCol))) return Promise.resolve(null);
+			// Commands are recognized on the first line only, as the editor's command menu is.
+			if (cursorLine === 0 && rtxIsCommandOffText((lines[0] ?? "").slice(0, cursorCol)))
+				return Promise.resolve(null);
 			return provider.getSuggestions(lines, cursorLine, cursorCol, options);
 		},
 		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {

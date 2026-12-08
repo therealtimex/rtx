@@ -599,7 +599,9 @@ async function terminalChecks({ env, work, agentDir, project }) {
 		const entered = tui[`enter ${command.name}`]?.text ?? "";
 		check(
 			`typed exactly, /${command.name} brings up no suggestion and Enter sends nothing`,
-			!/skill:/.test(exact.slice(exact.lastIndexOf(`/${command.name}`))) && !entered.includes(SKILL_BODY),
+			exact.includes(`/${command.name}`) &&
+				!/skill:/.test(exact.slice(exact.lastIndexOf(`/${command.name}`))) &&
+				!entered.includes(SKILL_BODY),
 			{ exact: exact.slice(-300), entered: entered.slice(-300) },
 		);
 	}
