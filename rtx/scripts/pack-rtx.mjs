@@ -2,8 +2,11 @@
 // Build the rtx package from a built pi coding-agent package.
 //
 // The rebrand lives only in the package.json this script writes: pi reads `piConfig` from its own
-// package.json at run time, so no upstream source file changes. Input is either the built
-// `packages/coding-agent` folder of this repo, or the unpacked upstream npm tarball.
+// package.json at run time. The same file carries `rtx.customizations: true`, the one switch that turns
+// on rtx's source customizations (packages/coding-agent/src/rtx/customizations.ts); without it they are
+// off, so upstream's own build and tests see upstream behaviour. Every customization is listed in
+// rtx/CUSTOMIZATIONS.md. Input is either the built `packages/coding-agent` folder of this repo, or the
+// unpacked upstream npm tarball (which has no customizations).
 //
 // Usage:
 //   node rtx/scripts/pack-rtx.mjs --rtx-version <x.y.z> --out <dir>
@@ -131,7 +134,7 @@ writeFileSync(
 			engines: upstream.engines,
 			dependencies,
 			bundleDependencies: RUNTIME_PACKAGES,
-			rtx: { upstream: { name: upstream.name, version: upstream.version } },
+			rtx: { upstream: { name: upstream.name, version: upstream.version }, customizations: true },
 		},
 		null,
 		2,

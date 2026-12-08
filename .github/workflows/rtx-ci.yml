@@ -34,6 +34,12 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
+      - name: Every source patch has a row in rtx/CUSTOMIZATIONS.md
+        run: |
+          tag="v$(node -p 'require("./packages/coding-agent/package.json").version')"
+          git fetch --no-tags --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          node rtx/scripts/check-customizations.mjs
+
       # Not `npm run build`: that regenerates model data from the live models.dev catalog, so the
       # same commit would build differently from day to day (see the script).
       - name: Use the model data of the upstream release
@@ -97,8 +103,9 @@ jobs:
       - name: Smoke test
         run: node rtx/test/smoke.mjs packed/package --expect-version 0.0.0-ci
 
-  # Upstream's own suite for the package rtx ships. It guards merges of upstream releases and any
-  # row in rtx/PATCHES.md. Widen it when a patch touches another package.
+  # Upstream's own suite for the package rtx ships, with the rtx.customizations switch off. It guards
+  # merges of upstream releases and the source patches in rtx/CUSTOMIZATIONS.md. Widen it when a patch
+  # touches another package.
   upstream-tests:
     name: upstream tests (coding-agent)
     runs-on: ubuntu-latest

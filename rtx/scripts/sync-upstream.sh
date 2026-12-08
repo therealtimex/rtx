@@ -34,7 +34,7 @@ git push origin "refs/tags/$TAG"
 git switch -c "$BRANCH" origin/realtimex
 if ! git merge --no-ff "$TAG" -m "Merge upstream pi $TAG into realtimex"; then
 	echo
-	echo "The merge has conflicts. Resolve them (each one should match a row in rtx/PATCHES.md)," >&2
+	echo "The merge has conflicts. Resolve them (each one should match a row in rtx/CUSTOMIZATIONS.md)," >&2
 	echo "commit, then run:" >&2
 	echo "  git push -u origin $BRANCH" >&2
 	echo "  gh pr create --repo $REPO --base realtimex --head $BRANCH --title \"Sync upstream pi $TAG\"" >&2
@@ -46,6 +46,8 @@ gh pr create --repo "$REPO" --base realtimex --head "$BRANCH" \
 	--title "Sync upstream pi $TAG" \
 	--body "Merges upstream pi $TAG into \`realtimex\`. Merge with a merge commit, never squash. Checklist: rtx/README.md, \"Taking an upstream release\"."
 
+echo
+echo "Next: follow \"After an upstream sync\" in rtx/CUSTOMIZATIONS.md (checks every customization)."
 echo
 echo "Workflows that are active and not ours (switch each off with: gh workflow disable <name> --repo $REPO):"
 gh workflow list --repo "$REPO" --json name,path,state \

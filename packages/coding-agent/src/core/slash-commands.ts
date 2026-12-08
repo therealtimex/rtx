@@ -1,4 +1,5 @@
 import { APP_NAME } from "../config.ts";
+import { rtxOffersCommand } from "../rtx/customizations.ts";
 import type { SourceInfo } from "./source-info.ts";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
@@ -16,6 +17,7 @@ export interface BuiltinSlashCommand {
 	argumentHint?: string;
 }
 
+// RealTimeX (rtx/CUSTOMIZATIONS.md): rtx leaves out the commands it turns off.
 export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "settings", description: "Open settings menu" },
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
@@ -41,4 +43,4 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "resume", description: "Resume another session" },
 	{ name: "reload", description: "Reload keybindings, extensions, skills, prompts, themes, and context files" },
 	{ name: "quit", description: `Quit ${APP_NAME}` },
-];
+].filter((command) => rtxOffersCommand(command.name));
