@@ -26,6 +26,7 @@ import {
 	type TuiMode,
 	type WarningSettings,
 } from "../../../core/settings-manager.ts";
+import { RTX_CUSTOMIZATIONS } from "../../../rtx/customizations.ts";
 import {
 	getSettingsListTheme,
 	parseAutoThemeSetting,
@@ -802,6 +803,10 @@ export class SettingsSelectorComponent extends Container {
 					new ThemeSubmenu(currentValue, config.terminalTheme, config.availableThemes, callbacks, done),
 			},
 		];
+
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): rtx has no /share, so its destination is not a setting.
+		const shareDestinationAt = items.findIndex((item) => item.id === "share-destination");
+		if (RTX_CUSTOMIZATIONS && shareDestinationAt >= 0) items.splice(shareDestinationAt, 1);
 
 		// Only show image toggle if terminal supports it
 		if (supportsImages) {

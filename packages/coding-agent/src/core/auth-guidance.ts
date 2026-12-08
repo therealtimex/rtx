@@ -1,11 +1,13 @@
 import { join } from "node:path";
 import { getDocsPath } from "../config.ts";
+import { RTX_CUSTOMIZATIONS, RTX_PROVIDER_HELP } from "../rtx/customizations.ts";
 
 const UNKNOWN_PROVIDER = "unknown";
 
 export function getProviderLoginHelp(): string {
 	return [
-		"Use /login to log into a provider via OAuth or API key. See:",
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): rtx has no /login.
+		RTX_CUSTOMIZATIONS ? RTX_PROVIDER_HELP : "Use /login to log into a provider via OAuth or API key. See:",
 		`  ${join(getDocsPath(), "providers.md")}`,
 		`  ${join(getDocsPath(), "models.md")}`,
 	].join("\n");

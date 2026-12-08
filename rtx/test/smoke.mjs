@@ -6,9 +6,10 @@
 // provider from models.json, exactly one request when the server fails, a loaded extension, the
 // session file shape, a session file the host names, and the `rtx-run-settled` entry that marks the
 // end of a run, also after a retry delayed by a slow extension. It also checks each RealTimeX
-// customization listed in rtx/CUSTOMIZATIONS.md: rtx's own first sentence, no `<docs>` block, and, in
-// a real terminal, that /bug, /share, /login and /changelog are not offered, do nothing, and are not
-// suggested after an error or a crash. The terminal checks need python3 and do not run on Windows.
+// customization listed in rtx/CUSTOMIZATIONS.md: rtx's own first sentence, no `<docs>` block, and that
+// /bug, /share, /login and /changelog are not offered, do nothing, and are not suggested: after an
+// error, at a crash, at the next start, in the model list, in settings, or when no key is set. The
+// checks in a real terminal need python3 and do not run on Windows.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
 
@@ -174,6 +175,7 @@ for step in cfg["steps"]:
     raw = bytearray()
     pattern = re.compile(step["until"]) if "until" in step else None
     end = time.time() + (step.get("timeout", 30) if pattern else step.get("wait", 1))
+    settling = False
     while time.time() < end:
         ready, _, _ = select.select([fd], [], [], 0.1)
         if fd in ready:
@@ -184,9 +186,10 @@ for step in cfg["steps"]:
             if not data:
                 break
             raw.extend(data)
-        if pattern and pattern.search(ansi.sub("", raw.decode("utf-8", "replace"))):
-            time.sleep(step.get("settle", 0.5))
-            break
+        if pattern and not settling and pattern.search(ansi.sub("", raw.decode("utf-8", "replace"))):
+            # Keep reading for a moment: what follows the match belongs to this step.
+            settling = True
+            end = time.time() + step.get("settle", 0.5)
     text = ansi.sub("", raw.decode("utf-8", "replace"))
     results.append({"label": step.get("label", ""), "text": text, "matched": bool(pattern and pattern.search(text))})
 try:
@@ -461,8 +464,17 @@ async function main() {
 		result,
 	);
 
+	const { REALTIMEX_AI_API_KEY: _key, ...envWithoutKey } = env;
+	result = await run([...cloud, "-p", "Say hi"], envWithoutKey, project);
+	requests.splice(0);
+	check(
+		"with no key, the provider help does not suggest /login",
+		result.code !== 0 && /No API key found/.test(result.stderr) && !result.stderr.includes("/login"),
+		result.stderr.slice(0, 300),
+	);
+
 	if (canDriveTerminal()) {
-		await terminalChecks({ env, agentDir, project });
+		await terminalChecks({ env, work, agentDir, project });
 	} else if (process.platform === "win32") {
 		console.log("skip the terminal checks (no pseudo-terminal on Windows)");
 	} else {
@@ -475,28 +487,49 @@ async function main() {
 	process.exit(failures.length === 0 ? 0 : 1);
 }
 
-async function terminalChecks({ env, agentDir, project }) {
-	// A crash recorded by an earlier run: the next start tells the person about it.
+async function terminalChecks({ env, work, agentDir, project }) {
+	const tuiEnv = { ...env, COLUMNS: "200", LINES: "60" };
+	// A real crash: an extension throws outside any handler, so rtx exits through its crash handler.
+	const crashAgentDir = join(work, "agent-crash");
+	mkdirSync(join(crashAgentDir, "extensions"), { recursive: true });
+	writeFileSync(join(crashAgentDir, "models.json"), readFileSync(join(agentDir, "models.json")));
+	writeFileSync(join(crashAgentDir, "settings.json"), readFileSync(join(agentDir, "settings.json")));
 	writeFileSync(
-		join(agentDir, "crashes.json"),
-		JSON.stringify([
-			{
-				timestamp: new Date().toISOString(),
-				version: "0.0.0",
-				kind: "uncaught_exception",
-				message: "smoke test crash",
-				stack: null,
-				sessionFile: null,
-				cwd: project,
-			},
-		]),
+		join(crashAgentDir, "extensions", "crash.js"),
+		`module.exports = function crashExtension(pi) {\n\tpi.on("turn_start", () => {\n\t\tsetTimeout(() => {\n\t\t\tthrow new Error("smoke test crash");\n\t\t}, 0);\n\t});\n};\n`,
 	);
+	const crashRun = await runTui([], { ...tuiEnv, RTX_CODING_AGENT_DIR: crashAgentDir }, project, [
+		{ label: "start", until: "cloud-model", timeout: 60, settle: 1 },
+		{ label: "crash", send: "Crash now\r", until: "uncaughtException", timeout: 30, settle: 2 },
+	]);
+	requests.splice(0);
+	const crashText = crashRun.crash?.text ?? "";
+	check(
+		"a crash does not suggest /bug",
+		crashRun.crash?.matched === true && !crashText.includes("/bug"),
+		crashRun.error ?? crashText.slice(-500),
+	);
+	// The next start tells the person about that crash.
+	if (existsSync(join(crashAgentDir, "crashes.json"))) {
+		writeFileSync(join(agentDir, "crashes.json"), readFileSync(join(crashAgentDir, "crashes.json")));
+	}
+
 	const backspaces = (text) => "\x7f".repeat(text.length);
 	const steps = [{ label: "start", until: "crashed on", timeout: 60, settle: 2 }];
 	for (const command of COMMANDS_OFF) {
 		steps.push({ label: `list ${command.name}`, send: command.prefix, wait: 1.5 });
 		steps.push({ label: `clear ${command.name}`, send: backspaces(command.prefix), wait: 0.5 });
 	}
+	// A command rtx keeps, so the checks above know the command list does show.
+	steps.push({ label: "list logout", send: "/logo", wait: 1.5 });
+	steps.push({ label: "clear logout", send: backspaces("/logo"), wait: 0.5 });
+	steps.push({ label: "model", send: "/model\r", wait: 2 });
+	steps.push({ label: "close model", send: "\x1b", wait: 1 });
+	steps.push({ label: "settings share", send: "/settings\r", wait: 1.5 });
+	steps.push({ label: "search share", send: "share", wait: 1.5 });
+	steps.push({ label: "search transport", send: `${backspaces("share")}transport`, wait: 1.5 });
+	steps.push({ label: "close settings", send: "\x1b", wait: 1 });
+	steps.push({ label: "close settings 2", send: "\x1b", wait: 1 });
 	for (const command of COMMANDS_OFF) {
 		steps.push({ label: `run ${command.name}`, send: `/${command.name}\r`, wait: 2 });
 	}
@@ -510,7 +543,7 @@ async function terminalChecks({ env, agentDir, project }) {
 	const watcher = setInterval(() => {
 		if (requests.length >= 1) serverMode = "bad-request";
 	}, 50);
-	const tui = await runTui([], { ...env, COLUMNS: "200", LINES: "60" }, project, steps);
+	const tui = await runTui([], tuiEnv, project, steps);
 	clearInterval(watcher);
 	serverMode = "ok";
 	const sent = requests.splice(0);
@@ -527,6 +560,9 @@ async function terminalChecks({ env, agentDir, project }) {
 		startText.slice(startText.indexOf("crashed") - 20, startText.indexOf("crashed") + 200),
 	);
 
+	check("the command list shows /logout, which rtx keeps", /Remove provider authentication/.test(tui["list logout"]?.text ?? ""), {
+		screen: (tui["list logout"]?.text ?? "").slice(-300),
+	});
 	for (const command of COMMANDS_OFF) {
 		const listed = tui[`list ${command.name}`]?.text ?? "";
 		check(`/${command.name} is not offered in the command list`, !listed.includes(command.description), {
@@ -534,6 +570,17 @@ async function terminalChecks({ env, agentDir, project }) {
 			screen: listed.slice(-300),
 		});
 	}
+	const modelText = tui.model?.text ?? "";
+	check(
+		"the model list hint does not suggest /login",
+		/Only showing models from configured providers/.test(modelText) && !modelText.includes("/login"),
+		modelText.slice(-300),
+	);
+	check(
+		"settings have no /share destination",
+		!/share destination/i.test(tui["search share"]?.text ?? "") && /Transport/.test(tui["search transport"]?.text ?? ""),
+		{ share: (tui["search share"]?.text ?? "").slice(-300), transport: (tui["search transport"]?.text ?? "").slice(-200) },
+	);
 	const ranCommands = COMMANDS_OFF.map((command) => tui[`run ${command.name}`]?.text ?? "").join("\n");
 	check(
 		"/bug, /share, /login and /changelog do nothing",

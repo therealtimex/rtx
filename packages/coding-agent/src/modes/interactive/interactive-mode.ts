@@ -136,6 +136,7 @@ import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
+import { RTX_CUSTOMIZATIONS, rtxSwallowsCommandText } from "../../rtx/customizations.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
@@ -1375,7 +1376,9 @@ export class InteractiveMode {
 			this.showWarning(
 				crash.kind === "terminal_lost"
 					? `${APP_NAME} exited on ${when} because its terminal went away (${crash.message}). Use /resume to continue that session.`
-					: `${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
+					: RTX_CUSTOMIZATIONS // RealTimeX (rtx/CUSTOMIZATIONS.md): rtx has no /bug.
+						? `${APP_NAME} crashed on ${when} (${crash.message}).`
+						: `${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
 			);
 		}
 
@@ -2354,7 +2357,8 @@ export class InteractiveMode {
 		if (extensionHint) {
 			this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", extensionHint), this.outputPad, 0));
 		}
-		if (this.recordCrash("fatal_error", error)) {
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): rtx records the crash but has no /bug to suggest.
+		if (this.recordCrash("fatal_error", error) && !RTX_CUSTOMIZATIONS) {
 			const instructions = this.crashReportInstructions();
 			this.chatContainer.addChild(new ThemedText(() => theme.fg("muted", instructions), this.outputPad, 0));
 		}
@@ -2413,6 +2417,7 @@ export class InteractiveMode {
 	}
 
 	private maybeSuggestBugReport(message: AssistantMessage): void {
+		if (RTX_CUSTOMIZATIONS) return; // RealTimeX (rtx/CUSTOMIZATIONS.md): rtx has no /bug.
 		if (message.stopReason !== "error" || isRetryableAssistantError(message)) return;
 		if (/\b(?:abort(?:ed)?|cancel(?:l?ed)?)\b/i.test(message.errorMessage ?? "")) return;
 		if (this.maybeShowInstallChangeWarning()) return;
@@ -3437,6 +3442,12 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+
+			// RealTimeX (rtx/CUSTOMIZATIONS.md): a command rtx turns off does nothing, and is not sent to the model.
+			if (rtxSwallowsCommandText(text)) {
+				this.editor.setText("");
+				return;
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -4691,7 +4702,8 @@ export class InteractiveMode {
 		console.error(error);
 		const extensionHint = this.getCrashExtensionHint(error);
 		if (extensionHint) console.error(`\n${extensionHint}`);
-		if (this.recordCrash("uncaught_exception", error)) {
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): rtx records the crash but has no /bug to suggest.
+		if (this.recordCrash("uncaught_exception", error) && !RTX_CUSTOMIZATIONS) {
 			console.error(`\n${this.crashReportInstructions()}`);
 		}
 		process.exit(1);
