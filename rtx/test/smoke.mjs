@@ -515,12 +515,31 @@ async function terminalChecks({ env, work, agentDir, project }) {
 		writeFileSync(join(agentDir, "crashes.json"), readFileSync(join(crashAgentDir, "crashes.json")));
 	}
 
+	// Skills whose names fuzzy-match the commands rtx turns off: "/share" matched
+	// skill:realtimex-human-requests, and Enter applied it (app #3740, QA D1).
+	const SKILL_BODY = "SMOKE-SKILL-BODY";
+	for (const name of ["realtimex-human-requests", "debug-login-changelog-notes"]) {
+		mkdirSync(join(agentDir, "skills", name), { recursive: true });
+		writeFileSync(
+			join(agentDir, "skills", name, "SKILL.md"),
+			`---\nname: ${name}\ndescription: Smoke test skill ${name}.\n---\n\n${SKILL_BODY} ${name}\n`,
+		);
+	}
+
 	const backspaces = (text) => "\x7f".repeat(text.length);
 	const steps = [{ label: "start", until: "crashed on", timeout: 60, settle: 2 }];
 	for (const command of COMMANDS_OFF) {
 		steps.push({ label: `list ${command.name}`, send: command.prefix, wait: 1.5 });
 		steps.push({ label: `clear ${command.name}`, send: backspaces(command.prefix), wait: 0.5 });
 	}
+	// Typed exactly, then Enter once the menu would be up.
+	for (const command of COMMANDS_OFF) {
+		steps.push({ label: `exact ${command.name}`, send: `/${command.name}`, wait: 1.5 });
+		steps.push({ label: `enter ${command.name}`, send: "\r", wait: 2 });
+	}
+	// The skills do come up for text that is not a command rtx turns off.
+	steps.push({ label: "list skill", send: "/human", wait: 1.5 });
+	steps.push({ label: "clear skill", send: backspaces("/human"), wait: 0.5 });
 	// A command rtx keeps, so the checks above know the command list does show.
 	steps.push({ label: "list logout", send: "/logo", wait: 1.5 });
 	steps.push({ label: "clear logout", send: backspaces("/logo"), wait: 0.5 });
@@ -572,6 +591,18 @@ async function terminalChecks({ env, work, agentDir, project }) {
 			screen: listed.slice(-300),
 		});
 	}
+	check("skills still come up in the command list", /skill:realtimex-human-requests/.test(tui["list skill"]?.text ?? ""), {
+		screen: (tui["list skill"]?.text ?? "").slice(-300),
+	});
+	for (const command of COMMANDS_OFF) {
+		const exact = tui[`exact ${command.name}`]?.text ?? "";
+		const entered = tui[`enter ${command.name}`]?.text ?? "";
+		check(
+			`typed exactly, /${command.name} brings up no suggestion and Enter sends nothing`,
+			!/skill:/.test(exact.slice(exact.lastIndexOf(`/${command.name}`))) && !entered.includes(SKILL_BODY),
+			{ exact: exact.slice(-300), entered: entered.slice(-300) },
+		);
+	}
 	const logoutText = tui.logout?.text ?? "";
 	check(
 		"/logout does not mention /login",
@@ -594,6 +625,7 @@ async function terminalChecks({ env, work, agentDir, project }) {
 		"/bug, /share, /login and /changelog do nothing",
 		!/What's New|No changelog entries|Pi developers|Bug report|GitHub CLI|gist|Radius|Sign in with|No login methods/i.test(ranCommands) &&
 			!sent.some((request) => userTexts(request).some((text) => COMMANDS_OFF.some((c) => text.includes(`/${c.name}`)))) &&
+			!sent.some((request) => userTexts(request).some((text) => text.includes(SKILL_BODY))) &&
 			tui.prompt?.matched === true &&
 			userTexts(sent[0]).at(-1) === "Say hi",
 		{ requests: sent.map((request) => userTexts(request).at(-1)), screen: ranCommands.slice(-600) },

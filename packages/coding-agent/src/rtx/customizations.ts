@@ -8,6 +8,7 @@
 // rtx/CUSTOMIZATIONS.md and checked by rtx/test/smoke.mjs.
 
 import { readFileSync } from "node:fs";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { getPackageJsonPath } from "../config.ts";
 
 function readSwitch(): boolean {
@@ -54,6 +55,45 @@ export function rtxSwallowsCommandText(text: string): boolean {
 	if (!RTX_CUSTOMIZATIONS) return false;
 	const match = /^\/([^\s/]+)(?:\s|$)/.exec(text);
 	return match !== null && RTX_COMMANDS_OFF.has(match[1]!);
+}
+
+/**
+ * Whether the text before the cursor is exactly a command rtx turns off (`/share`, no argument yet).
+ * Always false when the switch is off.
+ */
+export function rtxIsCommandOffText(textBeforeCursor: string): boolean {
+	if (!RTX_CUSTOMIZATIONS) return false;
+	const match = /^\/(\S+)$/.exec(textBeforeCursor.trimStart());
+	return match !== null && RTX_COMMANDS_OFF.has(match[1]!);
+}
+
+/**
+ * The editor's autocomplete, with no suggestion for text that is exactly a command rtx turns off.
+ * Otherwise the menu fuzzy-matches something else, `/share` offering `skill:realtimex-human-requests`
+ * for example, and Enter would apply it instead of submitting the text that does nothing. Wraps the
+ * provider last, after any extension's. Returns the provider unchanged when the switch is off.
+ */
+export function rtxGuardAutocomplete(provider: AutocompleteProvider): AutocompleteProvider {
+	if (!RTX_CUSTOMIZATIONS) return provider;
+	return {
+		get triggerCharacters() {
+			return provider.triggerCharacters;
+		},
+		set triggerCharacters(characters) {
+			provider.triggerCharacters = characters;
+		},
+		getSuggestions(lines, cursorLine, cursorCol, options) {
+			if (rtxIsCommandOffText((lines[cursorLine] ?? "").slice(0, cursorCol))) return Promise.resolve(null);
+			return provider.getSuggestions(lines, cursorLine, cursorCol, options);
+		},
+		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+			return provider.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+		},
+		...(provider.shouldTriggerFileCompletion && {
+			shouldTriggerFileCompletion: (lines: string[], cursorLine: number, cursorCol: number) =>
+				provider.shouldTriggerFileCompletion!(lines, cursorLine, cursorCol),
+		}),
+	};
 }
 
 /** The first line of the help shown when no provider is set up, in place of upstream's `/login` advice. */
