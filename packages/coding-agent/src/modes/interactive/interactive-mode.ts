@@ -136,7 +136,7 @@ import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
-import { RTX_CUSTOMIZATIONS, rtxSwallowsCommandText } from "../../rtx/customizations.ts";
+import { RTX_CUSTOMIZATIONS, rtxGuardAutocomplete, rtxSwallowsCommandText } from "../../rtx/customizations.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
@@ -981,6 +981,8 @@ export class InteractiveMode {
 		if (triggerCharacters.length > 0) {
 			provider.triggerCharacters = [...new Set(triggerCharacters)];
 		}
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): no suggestion for a command rtx turns off, so Enter submits it.
+		provider = rtxGuardAutocomplete(provider);
 
 		this.autocompleteProvider = provider;
 		this.defaultEditor.setAutocompleteProvider(provider);
