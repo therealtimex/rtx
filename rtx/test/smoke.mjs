@@ -8,7 +8,8 @@
 // end of a run, also after a retry delayed by a slow extension. It also checks each RealTimeX
 // customization listed in rtx/CUSTOMIZATIONS.md: rtx's own first sentence, no `<docs>` block, and that
 // /bug, /share, /login and /changelog are not offered, do nothing, and are not suggested: after an
-// error, at a crash, at the next start, in the model list, in settings, or when no key is set. The
+// error, at a crash, at the next start, in the model list, in settings, by /logout, or when no key is
+// set. The
 // checks in a real terminal need python3 and do not run on Windows.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
@@ -523,6 +524,7 @@ async function terminalChecks({ env, work, agentDir, project }) {
 	// A command rtx keeps, so the checks above know the command list does show.
 	steps.push({ label: "list logout", send: "/logo", wait: 1.5 });
 	steps.push({ label: "clear logout", send: backspaces("/logo"), wait: 0.5 });
+	steps.push({ label: "logout", send: "/logout\r", wait: 1.5 });
 	steps.push({ label: "model", send: "/model\r", wait: 2 });
 	steps.push({ label: "close model", send: "\x1b", wait: 1 });
 	steps.push({ label: "settings share", send: "/settings\r", wait: 1.5 });
@@ -570,6 +572,12 @@ async function terminalChecks({ env, work, agentDir, project }) {
 			screen: listed.slice(-300),
 		});
 	}
+	const logoutText = tui.logout?.text ?? "";
+	check(
+		"/logout does not mention /login",
+		/No stored credentials to remove/.test(logoutText) && !logoutText.includes("/login"),
+		logoutText.slice(-300),
+	);
 	const modelText = tui.model?.text ?? "";
 	check(
 		"the model list hint does not suggest /login",

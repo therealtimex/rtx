@@ -6372,7 +6372,9 @@ export class InteractiveMode {
 		}
 		if (providerOptions.length === 0) {
 			this.showStatus(
-				"No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged.",
+				RTX_CUSTOMIZATIONS // RealTimeX (rtx/CUSTOMIZATIONS.md): rtx has no /login.
+					? "No stored credentials to remove. Environment variables and models.json config are unchanged."
+					: "No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged.",
 			);
 			return;
 		}
