@@ -9,13 +9,15 @@
 // customization listed in rtx/CUSTOMIZATIONS.md: rtx's own first sentence, no `<docs>` block, and that
 // /bug, /share, /login and /changelog are not offered, do nothing, and are not suggested: after an
 // error, at a crash, at the next start, in the model list, in settings, by /logout, or when no key is
-// set. The
+// set. It also checks the state signals rtx writes for the desktop app (ADR-3759): nothing without
+// REALTIMEX_RTX_SIGNALS_PATH; with it, ready, turn_start and turn_end with the user message's entry id,
+// for a normal, a failed, a retried, a steered and a stopped turn. The
 // checks in a real terminal need python3 and do not run on Windows.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -44,6 +46,7 @@ function check(name, ok, detail) {
 
 const requests = [];
 let serverMode = "ok";
+const SLOW_ANSWER_MS = 4000;
 
 const server = createServer((request, response) => {
 	let body = "";
@@ -57,7 +60,7 @@ const server = createServer((request, response) => {
 		} catch {
 			parsed = undefined;
 		}
-		requests.push({ url: request.url, authorization: request.headers.authorization, body: parsed });
+		requests.push({ url: request.url, authorization: request.headers.authorization, body: parsed, at: Date.now() });
 		if (serverMode === "bad-request") {
 			// Not retryable, so rtx shows it as a final error turn.
 			response.writeHead(400, { "content-type": "application/json" });
@@ -71,6 +74,32 @@ const server = createServer((request, response) => {
 			return;
 		}
 		const base = { id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: parsed?.model };
+		if (serverMode === "tool" && !(parsed?.messages ?? []).some((message) => message.role === "tool")) {
+			// First a tool call that takes a few seconds, so that a test can type while the tool runs.
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "sleep 3" }) } };
+			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] })}\n\n`);
+			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+			response.write("data: [DONE]\n\n");
+			response.end();
+			return;
+		}
+		if (serverMode === "slow" || serverMode === "tool") {
+			// Answers the last user message, with a pause in the middle of the answer so that a test can type
+			// while rtx is working.
+			const asked = userTexts({ body: parsed }).at(-1) ?? "";
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			const send = (chunk) => response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+			send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Answer to " }, finish_reason: null }] });
+			const timer = setTimeout(() => {
+				send({ ...base, choices: [{ index: 0, delta: { content: `${asked}.` }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+				response.write("data: [DONE]\n\n");
+				response.end();
+			}, SLOW_ANSWER_MS);
+			response.on("close", () => clearTimeout(timer));
+			return;
+		}
 		const chunks = [
 			{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Hello from " }, finish_reason: null }] },
 			{ ...base, choices: [{ index: 0, delta: { content: "the fake server." }, finish_reason: null }] },
@@ -86,6 +115,7 @@ const server = createServer((request, response) => {
 function run(args, env, cwd) {
 	return new Promise((done) => {
 		const child = spawn(process.execPath, [cli, ...args], { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+		const pid = child.pid;
 		let stdout = "";
 		let stderr = "";
 		child.stdout.on("data", (chunk) => {
@@ -97,7 +127,7 @@ function run(args, env, cwd) {
 		const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
 		child.on("close", (code) => {
 			clearTimeout(timer);
-			done({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+			done({ code, pid, stdout: stdout.trim(), stderr: stderr.trim() });
 		});
 	});
 }
@@ -111,6 +141,36 @@ function readSession(file) {
 
 function settledEntries(entries) {
 	return entries.filter((entry) => entry.type === "custom" && entry.customType === "rtx-run-settled");
+}
+
+function readSignals(file) {
+	if (!existsSync(file)) return [];
+	return readFileSync(file, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+}
+
+function signalKinds(records) {
+	return records.map((record) =>
+		record.kind === "turn_end" ? `turn_end:${record.stopReason}` : record.kind === "turn_start" ? `turn_start:${record.how}` : record.kind,
+	);
+}
+
+function userEntries(entries) {
+	return entries.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+}
+
+// Files under dir changed since sinceMs (node_modules skipped), for "nothing was written" checks.
+function changedFiles(dir, sinceMs) {
+	const found = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) {
+			if (entry.name !== "node_modules") found.push(...changedFiles(path, sinceMs));
+		} else if (entry.isFile() && statSync(path).mtimeMs >= sinceMs) found.push(path);
+	}
+	return found;
 }
 
 function newSessionFile(dir, before) {
@@ -474,7 +534,10 @@ async function main() {
 		result.stderr.slice(0, 300),
 	);
 
+	await signalChecks({ env, work, agentDir, project, cloud, retryAgentDir });
+
 	if (canDriveTerminal()) {
+		await signalTerminalChecks({ env, work, project });
 		await terminalChecks({ env, work, agentDir, project });
 	} else if (process.platform === "win32") {
 		console.log("skip the terminal checks (no pseudo-terminal on Windows)");
@@ -486,6 +549,299 @@ async function main() {
 	rmSync(work, { recursive: true, force: true });
 	console.log(`\n${passed} passed, ${failures.length} failed`);
 	process.exit(failures.length === 0 ? 0 : 1);
+}
+
+// The state signals rtx writes for the desktop app (ADR-3759, rtx/CUSTOMIZATIONS.md "rtx-state-signals").
+async function signalChecks({ env, work, agentDir, project, cloud, retryAgentDir }) {
+	const signalsDir = join(work, "signals");
+	const sessionsDir = join(work, "sessions-signals");
+	for (const dir of [signalsDir, sessionsDir]) mkdirSync(dir, { recursive: true });
+	const signalFile = (name) => {
+		const file = join(signalsDir, `${name}.jsonl`);
+		writeFileSync(file, "");
+		return file;
+	};
+	const withSignals = (file, extra = {}) => ({
+		...env,
+		RTX_CODING_AGENT_SESSION_DIR: sessionsDir,
+		REALTIMEX_RTX_SIGNALS_PATH: file,
+		...extra,
+	});
+
+	// 1. Without the variable: no file anywhere, and the same answer as before.
+	const byHandStartMs = Date.now() - 1000;
+	let result = await run([...cloud, "-p", "Say hi"], { ...env, RTX_CODING_AGENT_SESSION_DIR: sessionsDir }, project);
+	requests.splice(0);
+	// No file name to look for without the variable: no file under the work folder holds a record.
+	const recordFiles = changedFiles(work, byHandStartMs).filter((path) => /"kind":"(ready|turn_start|turn_end)"/.test(readFileSync(path, "utf8")));
+	check(
+		"a run by hand writes no signal file",
+		result.code === 0 && result.stdout === "Hello from the fake server." && recordFiles.length === 0,
+		{ result, found: recordFiles },
+	);
+
+	// 2. One prompt: ready, turn_start and turn_end, named by the user message's entry id.
+	let file = signalFile("normal");
+	let before = readdirSync(sessionsDir);
+	result = await run([...cloud, "-p", "Say hi"], withSignals(file), project);
+	let sent = requests.splice(0);
+	let records = readSignals(file);
+	const normalSession = newSessionFile(sessionsDir, before);
+	let entries = normalSession ? readSession(normalSession) : [];
+	const [ready, start, end] = records;
+	const userEntry = userEntries(entries)[0];
+	const answerEntry = completedTurns(entries)[0];
+	check(
+		"signals: a prompt writes ready, turn_start and turn_end, in that order",
+		JSON.stringify(signalKinds(records)) === JSON.stringify(["ready", "turn_start:prompt", "turn_end:stop"]),
+		signalKinds(records),
+	);
+	check(
+		"signals: ready names the session file, the start reason, the rtx process and its version",
+		ready?.v === 1 &&
+			ready.sessionFile === normalSession &&
+			ready.reason === "startup" &&
+			ready.pid === result.pid &&
+			ready.sessionId === entries[0]?.id &&
+			typeof ready.version === "string" &&
+			(!expectVersion || ready.version === expectVersion),
+		{ ready, normalSession, pid: result.pid },
+	);
+	check(
+		"signals: the turn's id is the user message's entry id, on its start and its end",
+		typeof start?.id === "string" &&
+			start.id === userEntry?.id &&
+			end?.id === start.id &&
+			start.text === "Say hi" &&
+			end.text === "Hello from the fake server." &&
+			end.answerEntryId === answerEntry?.id &&
+			Array.isArray(end.foldedIds) &&
+			end.foldedIds.length === 0 &&
+			end.continuation === false,
+		{ start, end, userEntry: userEntry?.id, answerEntry: answerEntry?.id },
+	);
+	check(
+		"signals: turn_start is written before the model request",
+		sent.length === 1 && Date.parse(start?.at ?? "") <= sent[0].at,
+		{ startAt: start?.at, requestAt: sent[0] && new Date(sent[0].at).toISOString() },
+	);
+	const normalSessionId = entries[0]?.id;
+	const normalTurnId = start?.id;
+
+	// 3. Nothing rtx starts sees the variable: it is gone before any extension's session_start.
+	const probeAgentDir = join(work, "agent-env-probe");
+	const probe = join(work, "env-probe");
+	mkdirSync(join(probeAgentDir, "extensions"), { recursive: true });
+	writeFileSync(join(probeAgentDir, "models.json"), readFileSync(join(agentDir, "models.json")));
+	writeFileSync(join(probeAgentDir, "settings.json"), readFileSync(join(agentDir, "settings.json")));
+	writeFileSync(
+		join(probeAgentDir, "extensions", "env-probe.js"),
+		`module.exports = function envProbe(pi) {\n\tpi.on("session_start", () => {\n\t\trequire("node:fs").writeFileSync(${JSON.stringify(probe)}, String(process.env.REALTIMEX_RTX_SIGNALS_PATH));\n\t});\n};\n`,
+	);
+	file = signalFile("env-probe");
+	result = await run([...cloud, "-p", "Say hi"], withSignals(file, { RTX_CODING_AGENT_DIR: probeAgentDir }), project);
+	requests.splice(0);
+	check(
+		"signals: the variable is removed from rtx's environment once read",
+		result.code === 0 &&
+			existsSync(probe) &&
+			readFileSync(probe, "utf8") === "undefined" &&
+			readSignals(file)[0]?.kind === "ready",
+		{ code: result.code, probe: existsSync(probe) ? readFileSync(probe, "utf8") : null, kinds: signalKinds(readSignals(file)) },
+	);
+
+	// 4. A path that cannot be written: rtx works as before and says nothing about it.
+	const missing = join(work, "no-such-folder", "rtx-signals.jsonl");
+	before = readdirSync(sessionsDir);
+	result = await run([...cloud, "-p", "Say hi"], withSignals(missing), project);
+	requests.splice(0);
+	const missingSession = newSessionFile(sessionsDir, before);
+	entries = missingSession ? readSession(missingSession) : [];
+	check(
+		"signals: a file that cannot be written changes nothing",
+		result.code === 0 &&
+			result.stdout === "Hello from the fake server." &&
+			!existsSync(join(work, "no-such-folder")) &&
+			!/signal|REALTIMEX/i.test(result.stderr) &&
+			!entries.some((entry) => entry.message?.stopReason === "error" || entry.type === "custom" && entry.customType !== "rtx-run-settled"),
+		{ result, kinds: entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.type) },
+	);
+
+	// 4b. A named file that does not exist yet (its folder does): rtx creates it with the first record.
+	const notYet = join(signalsDir, "not-yet.jsonl");
+	result = await run([...cloud, "-p", "Say hi"], withSignals(notYet), project);
+	requests.splice(0);
+	check(
+		"signals: a named file that does not exist yet is created by the first record, readable by its owner only",
+		result.code === 0 &&
+			existsSync(notYet) &&
+			signalKinds(readSignals(notYet)).join(",") === "ready,turn_start:prompt,turn_end:stop" &&
+			(process.platform === "win32" || (statSync(notYet).mode & 0o777) === 0o600),
+		{
+			result,
+			kinds: existsSync(notYet) ? signalKinds(readSignals(notYet)) : null,
+			mode: existsSync(notYet) ? (statSync(notYet).mode & 0o777).toString(8) : null,
+		},
+	);
+
+	// 5. A failed turn ends once, with its error, after the run's rtx-run-settled entry.
+	serverMode = "bad-request";
+	file = signalFile("error");
+	before = readdirSync(sessionsDir);
+	result = await run([...cloud, "-p", "Fail now"], withSignals(file), project);
+	requests.splice(0);
+	serverMode = "ok";
+	records = readSignals(file);
+	const errorSession = newSessionFile(sessionsDir, before);
+	entries = errorSession ? readSession(errorSession) : [];
+	const settled = settledEntries(entries)[0];
+	const errorEnds = records.filter((record) => record.kind === "turn_end");
+	check(
+		"signals: a failed turn has one turn_end with its error, after rtx-run-settled",
+		JSON.stringify(signalKinds(records)) === JSON.stringify(["ready", "turn_start:prompt", "turn_end:error"]) &&
+			errorEnds[0].id === userEntries(entries)[0]?.id &&
+			typeof errorEnds[0].errorMessage === "string" &&
+			errorEnds[0].errorMessage.length > 0 &&
+			settled !== undefined &&
+			Date.parse(errorEnds[0].at) >= Date.parse(settled.timestamp),
+		{ kinds: signalKinds(records), end: errorEnds[0], settledAt: settled?.timestamp },
+	);
+
+	// 6. An error rtx retries by itself: no end for the error, one end for the retried answer.
+	serverMode = "fail-once";
+	file = signalFile("retry");
+	result = await run(
+		["--provider", "realtimex-local", "--model", "local-model", "-p", "Say hi"],
+		withSignals(file, { RTX_CODING_AGENT_DIR: retryAgentDir }),
+		project,
+	);
+	sent = requests.splice(0);
+	serverMode = "ok";
+	records = readSignals(file);
+	check(
+		"signals: a retried error ends once, with the retried answer",
+		result.code === 0 &&
+			sent.length === 2 &&
+			JSON.stringify(signalKinds(records)) === JSON.stringify(["ready", "turn_start:prompt", "turn_end:stop"]) &&
+			records[2].text === "Hello from the fake server." &&
+			records[2].id === records[1].id,
+		{ code: result.code, requests: sent.length, kinds: signalKinds(records) },
+	);
+
+	// 10. A resumed session: ready names its file, a new message gets a new id.
+	file = signalFile("resume");
+	result = await run([...cloud, "--session-id", normalSessionId ?? "", "-p", "--", "Again"], withSignals(file), project);
+	requests.splice(0);
+	records = readSignals(file);
+	entries = normalSession ? readSession(normalSession) : [];
+	const resumedUser = userEntries(entries)[1];
+	check(
+		"signals: a resumed session names its file and gives the new message a new id",
+		result.code === 0 &&
+			records[0]?.kind === "ready" &&
+			records[0].sessionFile === normalSession &&
+			records[0].sessionId === normalSessionId &&
+			records[1]?.kind === "turn_start" &&
+			records[1].id === resumedUser?.id &&
+			records[1].id !== normalTurnId &&
+			records[2]?.kind === "turn_end" &&
+			records[2].id === records[1].id,
+		{ code: result.code, records, resumedUser: resumedUser?.id },
+	);
+}
+
+// The interactive cases: a message typed while rtx works (a steer), Esc, and a command that starts no turn.
+async function signalTerminalChecks({ env, work, project }) {
+	const sessionsDir = join(work, "sessions-signals-tui");
+	mkdirSync(sessionsDir, { recursive: true });
+	const file = join(work, "signals", "tui.jsonl");
+	writeFileSync(file, "");
+	const tuiEnv = { ...env, COLUMNS: "200", LINES: "60", RTX_CODING_AGENT_SESSION_DIR: sessionsDir, REALTIMEX_RTX_SIGNALS_PATH: file };
+	serverMode = "slow";
+	const tui = await runTui([], tuiEnv, project, [
+		{ label: "start", until: "cloud-model", timeout: 60, settle: 1 },
+		{ label: "first", send: "First question\r", until: "Answer to", timeout: 30 },
+		{ label: "steer", send: "Second question\r", until: "Answer to Second question", timeout: 30, settle: 1 },
+		{ label: "third", send: "Third question\r", until: "Answer to", timeout: 30 },
+		{ label: "stop", send: "\x1b", wait: 2 },
+		{ label: "fourth", send: "Fourth question\r", until: "Answer to Fourth question", timeout: 30, settle: 1 },
+		{ label: "logout", send: "/logout\r", wait: 1.5 },
+	]);
+	serverMode = "ok";
+	requests.splice(0);
+	const records = readSignals(file);
+	const kinds = signalKinds(records);
+	const byText = (kind, text) => records.find((record) => record.kind === kind && record.text === text);
+	const startOf = (text) => byText("turn_start", text);
+	const endOf = (text) => {
+		const begun = startOf(text);
+		return begun ? records.find((record) => record.kind === "turn_end" && record.id === begun.id) : undefined;
+	};
+	if (tui.error) {
+		check("signals: the interactive terminal runs", false, tui.error.slice(0, 400));
+		return;
+	}
+	const first = startOf("First question");
+	const second = startOf("Second question");
+	check(
+		"signals: a message typed while rtx works is steered and gets its own start and end",
+		first?.how === "prompt" &&
+			second?.how === "steer" &&
+			first.id !== second.id &&
+			endOf("First question")?.text === "Answer to First question." &&
+			endOf("Second question")?.text === "Answer to Second question." &&
+			records.indexOf(endOf("First question")) < records.indexOf(second) &&
+			records.indexOf(second) < records.indexOf(endOf("Second question")),
+		{ kinds, steer: (tui.steer?.text ?? "").slice(-300) },
+	);
+	const third = startOf("Third question");
+	const thirdEnd = endOf("Third question");
+	const fourth = startOf("Fourth question");
+	check(
+		"signals: Esc ends the open turn as aborted, and the next message starts a new one",
+		thirdEnd?.stopReason === "aborted" &&
+			thirdEnd.text === "" &&
+			fourth !== undefined &&
+			fourth.id !== third?.id &&
+			endOf("Fourth question")?.stopReason === "stop",
+		{ kinds },
+	);
+	check(
+		"signals: a command that starts no turn writes nothing",
+		records.filter((record) => record.kind === "turn_start").length === 4 &&
+			records.at(-1) === endOf("Fourth question") &&
+			/No stored credentials to remove/.test(tui.logout?.text ?? ""),
+		{ kinds, logout: (tui.logout?.text ?? "").slice(-200) },
+	);
+
+	// A message steered in while a tool runs reaches the model in the same answer: one end, for the newest
+	// message, that names the earlier one as folded into it.
+	const foldFile = join(work, "signals", "fold.jsonl");
+	writeFileSync(foldFile, "");
+	serverMode = "tool";
+	const fold = await runTui([], { ...tuiEnv, REALTIMEX_RTX_SIGNALS_PATH: foldFile }, project, [
+		{ label: "start", until: "cloud-model", timeout: 60, settle: 1 },
+		{ label: "tool", send: "Run the tool\r", until: "sleep 3", timeout: 30 },
+		{ label: "steer", send: "Second question\r", until: "Answer to Second question", timeout: 30, settle: 1 },
+	]);
+	serverMode = "ok";
+	requests.splice(0);
+	const folded = readSignals(foldFile);
+	const toolStart = folded.find((record) => record.kind === "turn_start" && record.text === "Run the tool");
+	const steerStart = folded.find((record) => record.kind === "turn_start" && record.text === "Second question");
+	const foldEnds = folded.filter((record) => record.kind === "turn_end");
+	check(
+		"signals: a message steered in while a tool runs ends with the answer, the earlier one folded into it",
+		!fold.error &&
+			toolStart?.how === "prompt" &&
+			steerStart?.how === "steer" &&
+			foldEnds.length === 1 &&
+			foldEnds[0].id === steerStart.id &&
+			foldEnds[0].stopReason === "stop" &&
+			foldEnds[0].text === "Answer to Second question." &&
+			JSON.stringify(foldEnds[0].foldedIds) === JSON.stringify([toolStart.id]),
+		{ error: fold.error?.slice(0, 300), kinds: signalKinds(folded), ends: foldEnds, screen: (fold.steer?.text ?? "").slice(-300) },
+	);
 }
 
 async function terminalChecks({ env, work, agentDir, project }) {
