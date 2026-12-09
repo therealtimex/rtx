@@ -104,7 +104,8 @@ export default function rtxStateSignalsExtension(pi: ExtensionAPI): void {
 			...fields,
 		};
 		try {
-			appendFileSync(path, `${JSON.stringify(record)}\n`);
+			// A file the first record creates is the owner's only: records carry prompt text.
+			appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		} catch {
 			disabled = true;
 		}

@@ -672,9 +672,16 @@ async function signalChecks({ env, work, agentDir, project, cloud, retryAgentDir
 	result = await run([...cloud, "-p", "Say hi"], withSignals(notYet), project);
 	requests.splice(0);
 	check(
-		"signals: a named file that does not exist yet is created by the first record",
-		result.code === 0 && existsSync(notYet) && signalKinds(readSignals(notYet)).join(",") === "ready,turn_start:prompt,turn_end:stop",
-		{ result, kinds: existsSync(notYet) ? signalKinds(readSignals(notYet)) : null },
+		"signals: a named file that does not exist yet is created by the first record, readable by its owner only",
+		result.code === 0 &&
+			existsSync(notYet) &&
+			signalKinds(readSignals(notYet)).join(",") === "ready,turn_start:prompt,turn_end:stop" &&
+			(process.platform === "win32" || (statSync(notYet).mode & 0o777) === 0o600),
+		{
+			result,
+			kinds: existsSync(notYet) ? signalKinds(readSignals(notYet)) : null,
+			mode: existsSync(notYet) ? (statSync(notYet).mode & 0o777).toString(8) : null,
+		},
 	);
 
 	// 5. A failed turn ends once, with its error, after the run's rtx-run-settled entry.
