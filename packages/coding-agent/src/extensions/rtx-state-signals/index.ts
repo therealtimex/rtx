@@ -17,7 +17,7 @@
 // - turn_start  { id, text, how, turnIndex }                         the user message's entry is saved
 // - turn_end    { id, stopReason, text, errorMessage?, answerEntryId?, foldedIds, continuation }
 
-import { accessSync, appendFileSync, constants } from "node:fs";
+import { appendFileSync } from "node:fs";
 import { VERSION } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 
@@ -55,14 +55,9 @@ function takeSignalsPath(): string | undefined {
 		signalsPathRead = true;
 		const value = process.env[RTX_SIGNALS_ENV];
 		delete process.env[RTX_SIGNALS_ENV];
+		// No check here: the first append creates a file that does not exist yet, and a failed
+		// append turns the extension off.
 		signalsPath = typeof value === "string" && value.trim() ? value.trim() : undefined;
-		if (signalsPath) {
-			try {
-				accessSync(signalsPath, constants.W_OK);
-			} catch {
-				disabled = true;
-			}
-		}
 	}
 	return disabled ? undefined : signalsPath;
 }
@@ -144,7 +139,10 @@ export default function rtxStateSignalsExtension(pi: ExtensionAPI): void {
 	};
 
 	const howFor = (text: string): How => {
-		const index = inputs.findIndex((input) => input.text === text);
+		let index = inputs.findIndex((input) => input.text === text);
+		// A prompt template or skill command ("/name ...") is expanded after the input event, so the
+		// saved message's text differs from the typed one: take the oldest such input.
+		if (index < 0) index = inputs.findIndex((input) => input.text.trimStart().startsWith("/"));
 		if (index < 0) return "unknown";
 		const [input] = inputs.splice(index, 1);
 		return input.how;

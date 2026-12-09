@@ -17,7 +17,7 @@
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -161,12 +161,14 @@ function userEntries(entries) {
 	return entries.filter((entry) => entry.type === "message" && entry.message?.role === "user");
 }
 
-function findFiles(dir, name) {
+// Files under dir changed since sinceMs (node_modules skipped), for "nothing was written" checks.
+function changedFiles(dir, sinceMs) {
 	const found = [];
 	for (const entry of readdirSync(dir, { withFileTypes: true })) {
 		const path = join(dir, entry.name);
-		if (entry.isDirectory()) found.push(...findFiles(path, name));
-		else if (entry.name === name) found.push(path);
+		if (entry.isDirectory()) {
+			if (entry.name !== "node_modules") found.push(...changedFiles(path, sinceMs));
+		} else if (entry.isFile() && statSync(path).mtimeMs >= sinceMs) found.push(path);
 	}
 	return found;
 }
@@ -567,12 +569,15 @@ async function signalChecks({ env, work, agentDir, project, cloud, retryAgentDir
 	});
 
 	// 1. Without the variable: no file anywhere, and the same answer as before.
+	const byHandStartMs = Date.now() - 1000;
 	let result = await run([...cloud, "-p", "Say hi"], { ...env, RTX_CODING_AGENT_SESSION_DIR: sessionsDir }, project);
 	requests.splice(0);
+	// No file name to look for without the variable: no file under the work folder holds a record.
+	const recordFiles = changedFiles(work, byHandStartMs).filter((path) => /"kind":"(ready|turn_start|turn_end)"/.test(readFileSync(path, "utf8")));
 	check(
 		"a run by hand writes no signal file",
-		result.code === 0 && result.stdout === "Hello from the fake server." && findFiles(work, "rtx-signals.jsonl").length === 0,
-		{ result, found: findFiles(work, "rtx-signals.jsonl") },
+		result.code === 0 && result.stdout === "Hello from the fake server." && recordFiles.length === 0,
+		{ result, found: recordFiles },
 	);
 
 	// 2. One prompt: ready, turn_start and turn_end, named by the user message's entry id.
@@ -660,6 +665,16 @@ async function signalChecks({ env, work, agentDir, project, cloud, retryAgentDir
 			!/signal|REALTIMEX/i.test(result.stderr) &&
 			!entries.some((entry) => entry.message?.stopReason === "error" || entry.type === "custom" && entry.customType !== "rtx-run-settled"),
 		{ result, kinds: entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.type) },
+	);
+
+	// 4b. A named file that does not exist yet (its folder does): rtx creates it with the first record.
+	const notYet = join(signalsDir, "not-yet.jsonl");
+	result = await run([...cloud, "-p", "Say hi"], withSignals(notYet), project);
+	requests.splice(0);
+	check(
+		"signals: a named file that does not exist yet is created by the first record",
+		result.code === 0 && existsSync(notYet) && signalKinds(readSignals(notYet)).join(",") === "ready,turn_start:prompt,turn_end:stop",
+		{ result, kinds: existsSync(notYet) ? signalKinds(readSignals(notYet)) : null },
 	);
 
 	// 5. A failed turn ends once, with its error, after the run's rtx-run-settled entry.
