@@ -3,6 +3,12 @@ import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
+import {
+	RTX_SHELL_PID_FILE_ENV_VAR,
+	rtxNewShellPidFile,
+	rtxTrackWindowsStop,
+	rtxUntrackWindowsStop,
+} from "../../rtx/windows-stop.ts";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getShellConfig,
@@ -130,13 +136,22 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			const transport = shellConfig.commandTransport ?? "argv";
 			const commandFromStdin = transport === "stdin";
 			const shellEnv = env ?? getShellEnv();
+			// RealTimeX (rtx/CUSTOMIZATIONS.md): the file the Windows shell writes its group to (app #3875).
+			const rtxPidFile = shellConfig.processList ? rtxNewShellPidFile() : undefined;
 			const child = spawn(
 				shellConfig.shell,
 				transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
 				{
 					cwd,
 					detached: process.platform !== "win32",
-					env: transport === "env" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: command } : shellEnv,
+					env:
+						transport === "env"
+							? {
+									...shellEnv,
+									[SHELL_COMMAND_ENV_VAR]: command,
+									...(rtxPidFile ? { [RTX_SHELL_PID_FILE_ENV_VAR]: rtxPidFile } : {}),
+								}
+							: shellEnv,
 					stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 					windowsHide: true,
 				},
@@ -146,6 +161,9 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				child.stdin?.end(command);
 			}
 			if (child.pid) trackDetachedChildPid(child.pid);
+			if (child.pid && rtxPidFile && shellConfig.processList) {
+				rtxTrackWindowsStop(child.pid, rtxPidFile, shellConfig.processList, child);
+			}
 			const startedAt = performance.now();
 			let shellExitedAfterMs: number | undefined;
 			child.once("exit", () => {
@@ -198,6 +216,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				return { exitCode: resolvedExitCode };
 			} finally {
 				if (child.pid) untrackDetachedChildPid(child.pid);
+				if (rtxPidFile) rtxUntrackWindowsStop(child.pid, rtxPidFile);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
 				if (signal) signal.removeEventListener("abort", onAbort);
 			}
