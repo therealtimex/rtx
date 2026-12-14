@@ -1,6 +1,24 @@
 // RealTimeX addition (rtx/CUSTOMIZATIONS.md): the kill set of a Windows stop (app #3875, ADR-3875).
-import { describe, expect, it } from "vitest";
-import { parseCygwinProcessList, rtxWindowsRunner, windowsKillSet } from "../src/rtx/windows-stop.ts";
+import type * as ChildProcess from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import {
+	parseCygwinProcessList,
+	rtxTrackWindowsStop,
+	rtxUntrackWindowsStop,
+	rtxWindowsRunner,
+	rtxWithWindowsGroups,
+	secondPassKillSet,
+	windowsKillSet,
+} from "../src/rtx/windows-stop.ts";
+
+const { spawnSyncMock } = vi.hoisted(() => ({ spawnSyncMock: vi.fn() }));
+vi.mock("node:child_process", async (importOriginal) => ({
+	...(await importOriginal<typeof ChildProcess>()),
+	spawnSync: spawnSyncMock,
+}));
 
 // `ps.exe -a` of the probe's B4 form (three scripts started at once, app #3875 out2.json): the command's
 // shell is Cygwin pid 399 (Windows pid 11464), led by the launcher, Windows pid 3224. 401 to 403 are the
@@ -54,6 +72,94 @@ describe("windowsKillSet", () => {
 			windowsKillSet(`${HEADER}\n      abc       1     399      11464  ? 1 15:20:01 bash`, SHELL, 399, false),
 		).toBeUndefined();
 	});
+});
+
+// After the first taskkill the shell and its leader are gone; the group id can be reused before the second
+// listing (review r1 P1).
+describe("secondPassKillSet", () => {
+	const leftover = "      404     401     399      15264  ?         197609 15:20:01 /usr/bin/sleep";
+
+	it("ends a member of the original group that the first pass missed", () => {
+		const listing = [HEADER, ROWS[1], leftover, ROWS[9]].join("\n");
+		expect(secondPassKillSet(listing, SHELL, 399)).toEqual([15264]);
+	});
+
+	it("ends nothing when a stranger now holds the group id as its pid, neither it nor its group", () => {
+		const stranger = [
+			"      399       1     500      22222  ?         197609 15:20:03 /usr/bin/bash",
+			"      501     399     500      22223  ?         197609 15:20:03 /usr/bin/sleep",
+		];
+		const listing = [HEADER, ROWS[1], ...stranger, leftover].join("\n");
+		expect(secondPassKillSet(listing, SHELL, 399)).toEqual([]);
+	});
+
+	it("ends nothing on output it cannot read", () => {
+		expect(secondPassKillSet("", SHELL, 399)).toEqual([]);
+	});
+});
+
+// rtx's exit clean-up runs right before exit: every listing together gets 500 ms (review r1 P2).
+describe("rtxWithWindowsGroups", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rtx-windows-stop-"));
+	const shells = [
+		{ pid: SHELL, group: 399, processList: "C:/Git/usr/bin/ps.exe", pidFile: join(dir, "a.pid") },
+		{ pid: 4000, group: 200, processList: "C:/msys64/usr/bin/ps.exe", pidFile: join(dir, "b.pid") },
+	];
+	const running = { exitCode: null, signalCode: null } as unknown as ChildProcess.ChildProcess;
+
+	afterEach(() => {
+		for (const shell of shells) rtxUntrackWindowsStop(shell.pid, shell.pidFile);
+		spawnSyncMock.mockReset();
+		vi.restoreAllMocks();
+	});
+
+	function track(list: typeof shells) {
+		for (const shell of list) {
+			writeFileSync(shell.pidFile, String(shell.group));
+			rtxTrackWindowsStop(shell.pid, shell.pidFile, shell.processList, running);
+		}
+	}
+
+	it("lists once per install and adds every group's members", () => {
+		track(shells.map((shell) => ({ ...shell, processList: shells[0].processList })));
+		vi.spyOn(Date, "now").mockReturnValue(1_000);
+		spawnSyncMock.mockReturnValue({ status: 0, stdout: LISTING });
+		expect(rtxWithWindowsGroups([SHELL, 4000])).toEqual([SHELL, 4000, ...GROUP, 5000]);
+		expect(spawnSyncMock).toHaveBeenCalledTimes(1);
+		expect(spawnSyncMock.mock.calls[0][2]).toMatchObject({ timeout: 500 });
+	});
+
+	it("shares one 500 ms budget: a second install's listing that no longer fits is skipped", () => {
+		track(shells);
+		let now = 1_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		spawnSyncMock.mockImplementation(() => {
+			now += 500;
+			return { status: 0, stdout: LISTING };
+		});
+		expect(rtxWithWindowsGroups([SHELL, 4000])).toEqual([SHELL, 4000, ...GROUP]);
+		expect(spawnSyncMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("gives the second listing only what is left of the budget", () => {
+		track(shells);
+		let now = 1_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		spawnSyncMock.mockImplementation(() => {
+			now += 300;
+			return { status: 0, stdout: LISTING };
+		});
+		rtxWithWindowsGroups([SHELL, 4000]);
+		expect(spawnSyncMock.mock.calls.map((call) => call[2].timeout)).toEqual([500, 200]);
+	});
+
+	it("keeps only the shells' own trees when the listing fails", () => {
+		track(shells);
+		spawnSyncMock.mockReturnValue({ status: null, stdout: "" });
+		expect(rtxWithWindowsGroups([SHELL, 4000])).toEqual([SHELL, 4000]);
+	});
+
+	afterAll(() => rmSync(dir, { recursive: true, force: true }));
 });
 
 describe("rtxWindowsRunner", () => {

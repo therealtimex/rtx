@@ -158,6 +158,15 @@ export function windowsKillSet(
 	return [...pids];
 }
 
+/**
+ * The second pass of a stop: members of the group that are still listed after the first taskkill ended the
+ * shell and its leader. A process that holds the group id as its pid by now is a stranger that reused it:
+ * then nothing is ended. Only the original group is ever looked at, never the group of a row with that pid.
+ */
+export function secondPassKillSet(psOutput: string, shellPid: number, groupId: number): number[] {
+	return windowsKillSet(psOutput, shellPid, groupId, true)?.filter((pid) => pid !== shellPid) ?? [];
+}
+
 function listProcesses(processList: string): Promise<string | undefined> {
 	return new Promise((done) => {
 		let output = "";
@@ -209,8 +218,7 @@ async function killGroup(shellPid: number, hint: StopHint, groupId: number, task
 	if (!first || first.length < 2) return;
 	// A program the group started between the listing and the kill escaped the first pass.
 	const relisted = await listProcesses(hint.processList);
-	const second = relisted === undefined ? undefined : windowsKillSet(relisted, shellPid, groupId, false);
-	const left = second?.filter((pid) => pid !== shellPid) ?? [];
+	const left = relisted === undefined ? [] : secondPassKillSet(relisted, shellPid, groupId);
 	if (left.length > 0) await taskkill(taskkillPath, left);
 }
 
@@ -230,23 +238,25 @@ export function rtxKillWindowsGroup(shellPid: number, taskkillPath: string): boo
 
 /**
  * Exit clean-up: the given shell pids plus every member of their groups, from one synchronous listing per
- * process list (in practice one). Returns the pids unchanged when there is nothing to go on.
+ * process list (in practice one). All listings share one 500 ms budget; a shell whose listing does not fit
+ * keeps only its own tree. Returns the pids unchanged when there is nothing to go on.
  */
 export function rtxWithWindowsGroups(shellPids: number[]): number[] {
 	const pids = new Set(shellPids);
 	const listings = new Map<string, string | undefined>();
+	const deadline = Date.now() + PROCESS_LIST_TIMEOUT_MS;
 	for (const shellPid of shellPids) {
 		const hint = hints.get(shellPid);
 		if (!hint) continue;
 		const groupId = readGroupId(hint.pidFile);
 		if (groupId === undefined) continue;
 		if (!listings.has(hint.processList)) {
-			const result = spawnSync(hint.processList, ["-a"], {
-				encoding: "utf8",
-				timeout: PROCESS_LIST_TIMEOUT_MS,
-				windowsHide: true,
-			});
-			listings.set(hint.processList, result.status === 0 ? result.stdout : undefined);
+			const budget = deadline - Date.now();
+			const result =
+				budget > 0
+					? spawnSync(hint.processList, ["-a"], { encoding: "utf8", timeout: budget, windowsHide: true })
+					: undefined;
+			listings.set(hint.processList, result?.status === 0 ? result.stdout : undefined);
 		}
 		const listed = listings.get(hint.processList);
 		const set = listed === undefined ? undefined : windowsKillSet(listed, shellPid, groupId, hasExited(hint.child));
