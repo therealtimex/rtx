@@ -47,6 +47,8 @@ function check(name, ok, detail) {
 const requests = [];
 let serverMode = "ok";
 const SLOW_ANSWER_MS = 4000;
+let timeoutToolCommand = "";
+let timeoutToolResult;
 
 const server = createServer((request, response) => {
 	let body = "";
@@ -80,6 +82,25 @@ const server = createServer((request, response) => {
 			const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "sleep 3" }) } };
 			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] })}\n\n`);
 			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+			response.write("data: [DONE]\n\n");
+			response.end();
+			return;
+		}
+		if (serverMode === "timeout-tool") {
+			// A bash command with a 2 s time limit, then a plain answer once the tool's result is back.
+			const result = (parsed?.messages ?? []).find((message) => message.role === "tool");
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			const send = (chunk) => response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+			if (!result) {
+				const args = JSON.stringify({ command: timeoutToolCommand, timeout: 2 });
+				const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: args } };
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+			} else {
+				timeoutToolResult = typeof result.content === "string" ? result.content : JSON.stringify(result.content);
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Noted." }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+			}
 			response.write("data: [DONE]\n\n");
 			response.end();
 			return;
@@ -534,6 +555,8 @@ async function main() {
 		result.stderr.slice(0, 300),
 	);
 
+	await stopChecks({ env, work, cloud });
+
 	await signalChecks({ env, work, agentDir, project, cloud, retryAgentDir });
 
 	if (canDriveTerminal()) {
@@ -549,6 +572,112 @@ async function main() {
 	rmSync(work, { recursive: true, force: true });
 	console.log(`\n${passed} passed, ${failures.length} failed`);
 	process.exit(failures.length === 0 ? 0 : 1);
+}
+
+// Processes alive now whose command line contains `token`. Test-only; speed does not matter here.
+function processesWith(token) {
+	if (process.platform === "win32") {
+		const script = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${token}*' } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`;
+		const listed = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+			encoding: "utf8",
+			windowsHide: true,
+		});
+		return (listed.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	}
+	const listed = spawnSync("pgrep", ["-fl", token], { encoding: "utf8" });
+	return (listed.stdout ?? "").split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+// Ends only the test's own programs: a listed line must name sleep or bash as well as carry the token.
+function endProcesses(lines) {
+	for (const line of lines) {
+		if (!/\b(sleep|bash)(\.exe)?\b/i.test(line)) continue;
+		const pid = Number(line.split(" ")[0]);
+		if (!Number.isInteger(pid) || pid <= 0) continue;
+		if (process.platform === "win32") spawnSync("taskkill.exe", ["/F", "/PID", String(pid)], { windowsHide: true });
+		else {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Already gone.
+			}
+		}
+	}
+}
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+// A stopped command must leave nothing running and nothing done later (app #3875). On Windows, Stop, a
+// command's time limit and rtx's exit clean-up all end a command with the same kill; the time limit is
+// the form a test without a terminal can drive. Each form starts programs whose command line carries a
+// unique token and that write a marker file when they finish. Runs on every platform.
+async function stopChecks({ env, work, cloud }) {
+	const dir = join(work, "stop");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "slow.sh"), '#!/bin/bash\nsleep "$1"\necho done > "$2"\n', { mode: 0o755 });
+	// Writes a line every 40 ms for about 7 s, then marks its work done. The pause is `read -t` on a pipe that
+	// stays silent, not a program per line: the tool keeps waiting only while output arrives at least every
+	// 100 ms after the shell has exited (waitForChildProcess).
+	writeFileSync(
+		join(dir, "tick.sh"),
+		'#!/bin/bash\nexec 3< <(exec sleep "$1")\nend=$((SECONDS + 7))\nwhile [ $SECONDS -lt $end ]; do echo tick; read -t 0.04 -u 3; done\necho done > "$2"\n',
+		{ mode: 0o755 },
+	);
+	// The app passes its whole environment to rtx; these matter to the shell and to temp files on Windows.
+	const stopEnv = { ...env };
+	for (const name of ["TEMP", "TMP", "ProgramFiles", "ProgramFiles(x86)", "SystemDrive", "windir", "ComSpec"]) {
+		if (process.env[name] !== undefined) stopEnv[name] = process.env[name];
+	}
+	const forms = [
+		{
+			name: "windows stop: a timed-out script's program is gone and its work is not done",
+			token: "7.31147",
+			command: "bash slow.sh 7.31147 A.txt",
+			markers: ["A.txt"],
+			seconds: 7.31147,
+		},
+		{
+			name: "windows stop: timed-out background scripts (&, the B4 form) are gone and their work is not done",
+			token: "7.32253",
+			command: "for i in 1 2 3; do bash slow.sh 7.32253 B.$i.txt & done; wait",
+			markers: ["B.1.txt", "B.2.txt", "B.3.txt"],
+			seconds: 7.32253,
+		},
+		{
+			// The shell exits at once; the program keeps writing, so the tool waits for it until the time limit.
+			name: "windows stop: a background program that outlived its shell is gone",
+			token: "9.04417",
+			command: "bash tick.sh 9.04417 C.txt &",
+			markers: ["C.txt"],
+			seconds: 7,
+		},
+	];
+	const pending = [];
+	for (const form of forms) {
+		serverMode = "timeout-tool";
+		timeoutToolCommand = form.command;
+		timeoutToolResult = undefined;
+		const result = await run([...cloud, "-p", "Run the command."], stopEnv, dir);
+		requests.splice(0);
+		serverMode = "ok";
+		const endedAt = Date.now();
+		await pause(3000);
+		const alive = processesWith(form.token);
+		endProcesses(alive);
+		pending.push({ form, result, toolResult: timeoutToolResult, alive, deadline: endedAt + form.seconds * 1000 + 2000 });
+	}
+	await pause(Math.max(0, ...pending.map((item) => item.deadline - Date.now())));
+	for (const { form, result, toolResult, alive } of pending) {
+		const done = form.markers.filter((name) => existsSync(join(dir, name)));
+		check(
+			form.name,
+			result.code === 0 &&
+				/Command timed out after 2 seconds/.test(toolResult ?? "") &&
+				alive.length === 0 &&
+				done.length === 0,
+			{ code: result.code, toolResult: (toolResult ?? "").slice(-300), alive, done, stderr: result.stderr.slice(0, 300) },
+		);
+	}
 }
 
 // The state signals rtx writes for the desktop app (ADR-3759, rtx/CUSTOMIZATIONS.md "rtx-state-signals").
