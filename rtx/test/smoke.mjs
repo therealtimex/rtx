@@ -574,7 +574,8 @@ async function main() {
 	process.exit(failures.length === 0 ? 0 : 1);
 }
 
-// Processes alive now whose command line contains `token`. Test-only; speed does not matter here.
+// Processes alive now whose command line contains `token`. Test-only; speed does not matter here. Throws
+// when the listing itself fails, so a missing tool never reads as "nothing is running".
 function processesWith(token) {
 	if (process.platform === "win32") {
 		const script = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${token}*' } | ForEach-Object { "$($_.ProcessId) $($_.Name)" }`;
@@ -582,10 +583,17 @@ function processesWith(token) {
 			encoding: "utf8",
 			windowsHide: true,
 		});
-		return (listed.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+		if (listed.error || listed.status !== 0) {
+			throw new Error(`cannot list processes: ${listed.error?.message ?? listed.stderr?.slice(0, 300)}`);
+		}
+		return listed.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	}
+	// pgrep exits 1 when nothing matches, 2 or more when it cannot look.
 	const listed = spawnSync("pgrep", ["-fl", token], { encoding: "utf8" });
-	return (listed.stdout ?? "").split("\n").map((line) => line.trim()).filter(Boolean);
+	if (listed.error || (listed.status !== 0 && listed.status !== 1)) {
+		throw new Error(`cannot list processes: ${listed.error?.message ?? listed.stderr?.slice(0, 300)}`);
+	}
+	return listed.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
 }
 
 // Ends only the test's own programs: a listed line must name sleep or bash as well as carry the token.

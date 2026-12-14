@@ -3,9 +3,11 @@ import type * as ChildProcess from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
 	parseCygwinProcessList,
+	rtxKillWindowsGroup,
 	rtxTrackWindowsStop,
 	rtxUntrackWindowsStop,
 	rtxWindowsRunner,
@@ -122,7 +124,7 @@ describe("rtxWithWindowsGroups", () => {
 
 	it("lists once per install and adds every group's members", () => {
 		track(shells.map((shell) => ({ ...shell, processList: shells[0].processList })));
-		vi.spyOn(Date, "now").mockReturnValue(1_000);
+		vi.spyOn(performance, "now").mockReturnValue(1_000);
 		spawnSyncMock.mockReturnValue({ status: 0, stdout: LISTING });
 		expect(rtxWithWindowsGroups([SHELL, 4000])).toEqual([SHELL, 4000, ...GROUP, 5000]);
 		expect(spawnSyncMock).toHaveBeenCalledTimes(1);
@@ -132,7 +134,7 @@ describe("rtxWithWindowsGroups", () => {
 	it("shares one 500 ms budget: a second install's listing that no longer fits is skipped", () => {
 		track(shells);
 		let now = 1_000;
-		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(performance, "now").mockImplementation(() => now);
 		spawnSyncMock.mockImplementation(() => {
 			now += 500;
 			return { status: 0, stdout: LISTING };
@@ -144,13 +146,24 @@ describe("rtxWithWindowsGroups", () => {
 	it("gives the second listing only what is left of the budget", () => {
 		track(shells);
 		let now = 1_000;
-		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(performance, "now").mockImplementation(() => now);
 		spawnSyncMock.mockImplementation(() => {
 			now += 300;
 			return { status: 0, stdout: LISTING };
 		});
 		rtxWithWindowsGroups([SHELL, 4000]);
 		expect(spawnSyncMock.mock.calls.map((call) => call[2].timeout)).toEqual([500, 200]);
+	});
+
+	it("leaves a stop to upstream's taskkill when there is nothing to go on", () => {
+		const taskkill = "C:/Windows/System32/taskkill.exe";
+		expect(rtxKillWindowsGroup(SHELL, taskkill)).toBe(false); // a shell rtx did not start this way
+		rtxTrackWindowsStop(SHELL, shells[0].pidFile, shells[0].processList, running);
+		rmSync(shells[0].pidFile, { force: true });
+		expect(rtxKillWindowsGroup(SHELL, taskkill)).toBe(false); // the shell has not written its group yet
+		writeFileSync(shells[0].pidFile, "");
+		expect(rtxKillWindowsGroup(SHELL, taskkill)).toBe(false); // nor finished writing it
+		expect(spawnSyncMock).not.toHaveBeenCalled();
 	});
 
 	it("keeps only the shells' own trees when the listing fails", () => {

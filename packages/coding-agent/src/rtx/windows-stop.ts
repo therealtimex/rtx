@@ -18,6 +18,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { performance } from "node:perf_hooks";
 import { RTX_CUSTOMIZATIONS } from "./customizations.ts";
 
 /** Environment variable naming the file the shell writes its Cygwin pid to. */
@@ -244,14 +245,14 @@ export function rtxKillWindowsGroup(shellPid: number, taskkillPath: string): boo
 export function rtxWithWindowsGroups(shellPids: number[]): number[] {
 	const pids = new Set(shellPids);
 	const listings = new Map<string, string | undefined>();
-	const deadline = Date.now() + PROCESS_LIST_TIMEOUT_MS;
+	const deadline = performance.now() + PROCESS_LIST_TIMEOUT_MS;
 	for (const shellPid of shellPids) {
 		const hint = hints.get(shellPid);
 		if (!hint) continue;
 		const groupId = readGroupId(hint.pidFile);
 		if (groupId === undefined) continue;
 		if (!listings.has(hint.processList)) {
-			const budget = deadline - Date.now();
+			const budget = Math.floor(deadline - performance.now());
 			const result =
 				budget > 0
 					? spawnSync(hint.processList, ["-a"], { encoding: "utf8", timeout: budget, windowsHide: true })
