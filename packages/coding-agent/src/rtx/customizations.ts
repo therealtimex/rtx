@@ -98,6 +98,9 @@ export function rtxGuardAutocomplete(provider: AutocompleteProvider): Autocomple
 	};
 }
 
-/** The first line of the help shown when no provider is set up, in place of upstream's `/login` advice. */
+/**
+ * The first line of the help shown when no provider is set up, in place of upstream's `/login` advice.
+ * It names no provider: the app decides which ones rtx gets (Cloud, Local, NVIDIA Build, …; app #3866).
+ */
 export const RTX_PROVIDER_HELP =
-	"rtx gets RealTimeX Cloud and RealTimeX Local from the RealTimeX app. To add another provider, see:";
+	"rtx gets its providers from the RealTimeX app. Choose one for rtx there. To add another provider, see:";
