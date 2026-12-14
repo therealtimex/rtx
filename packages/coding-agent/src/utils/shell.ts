@@ -2,12 +2,23 @@ import { accessSync, constants } from "node:fs";
 import { delimiter, join, win32 } from "node:path";
 import { spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
+import {
+	rtxKillWindowsGroup,
+	rtxWindowsProcessList,
+	rtxWindowsRunner,
+	rtxWithWindowsGroups,
+} from "../rtx/windows-stop.ts";
 
 export interface ShellConfig {
 	shell: string;
 	args: string[];
 	/** How the command reaches the shell: appended to `args` (default), written to stdin, or set in `SHELL_COMMAND_ENV_VAR`. */
 	commandTransport?: "argv" | "stdin" | "env";
+	/**
+	 * RealTimeX (rtx/CUSTOMIZATIONS.md): the `ps.exe` of a Windows bash install, set when the runner writes
+	 * the shell's group to a file so that a stop can end the whole group (app #3875).
+	 */
+	processList?: string;
 }
 
 /** Environment variable that carries the command when `commandTransport` is `"env"`. */
@@ -41,6 +52,10 @@ const WINDOWS_ENV_COMMAND_RUNNER = `: "\${${SHELL_COMMAND_ENV_VAR}?pi: the comma
 function getBashShellConfig(shell: string): ShellConfig {
 	if (isLegacyWslBashPath(shell)) return { shell, args: ["-s"], commandTransport: "stdin" };
 	if (process.platform === "win32" && isWindowsBashPath(shell)) {
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): with ps.exe next to the shell, the runner writes its group to a file.
+		const processList = rtxWindowsProcessList(shell);
+		const runner = processList && rtxWindowsRunner(WINDOWS_ENV_COMMAND_RUNNER, SHELL_COMMAND_ENV_VAR);
+		if (processList && runner) return { shell, args: ["-c", runner], commandTransport: "env", processList };
 		return { shell, args: ["-c", WINDOWS_ENV_COMMAND_RUNNER], commandTransport: "env" };
 	}
 	return { shell, args: ["-c"] };
@@ -271,7 +286,8 @@ export function killTrackedDetachedChildren(): void {
 		// Callers exit right after this. Exiting kills the shell (libuv's job object), and taskkill /T
 		// then no longer finds the shell's descendants, so wait for taskkill. windowsHide gives it its own
 		// console, so a console close (SIGHUP) does not end it too.
-		const pidArgs = [...trackedDetachedChildPids].flatMap((pid) => ["/PID", String(pid)]);
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): also every member of each shell's Git Bash group.
+		const pidArgs = rtxWithWindowsGroups([...trackedDetachedChildPids]).flatMap((pid) => ["/PID", String(pid)]);
 		spawnSync(getTaskkillPath(), ["/F", "/T", ...pidArgs], {
 			stdio: "ignore",
 			timeout: 2000,
@@ -295,6 +311,8 @@ function getTaskkillPath(): string {
  */
 export function killProcessTree(pid: number): void {
 	if (process.platform === "win32") {
+		// RealTimeX (rtx/CUSTOMIZATIONS.md): end the command's whole Git Bash group, not only the shell's tree.
+		if (rtxKillWindowsGroup(pid, getTaskkillPath())) return;
 		try {
 			const child = spawn(getTaskkillPath(), ["/F", "/T", "/PID", String(pid)], {
 				stdio: "ignore",
