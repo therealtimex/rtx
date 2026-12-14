@@ -615,12 +615,12 @@ async function stopChecks({ env, work, cloud }) {
 	const dir = join(work, "stop");
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "slow.sh"), '#!/bin/bash\nsleep "$1"\necho done > "$2"\n', { mode: 0o755 });
-	// Writes a line every 40 ms for about 7 s, then marks its work done. The pause is `read -t` on a pipe that
+	// Writes a line every 40 ms for about 11 s, then marks its work done. The pause is `read -t` on a pipe that
 	// stays silent, not a program per line: the tool keeps waiting only while output arrives at least every
 	// 100 ms after the shell has exited (waitForChildProcess).
 	writeFileSync(
 		join(dir, "tick.sh"),
-		'#!/bin/bash\nexec 3< <(exec sleep "$1")\nend=$((SECONDS + 7))\nwhile [ $SECONDS -lt $end ]; do echo tick; read -t 0.04 -u 3; done\necho done > "$2"\n',
+		'#!/bin/bash\nexec 3< <(exec sleep "$1")\nend=$((SECONDS + 11))\nwhile [ $SECONDS -lt $end ]; do echo tick; read -t 0.04 -u 3; done\necho done > "$2"\n',
 		{ mode: 0o755 },
 	);
 	// The app passes its whole environment to rtx; these matter to the shell and to temp files on Windows.
@@ -631,27 +631,30 @@ async function stopChecks({ env, work, cloud }) {
 	const forms = [
 		{
 			name: "windows stop: a timed-out script's program is gone and its work is not done",
-			token: "7.31147",
-			command: "bash slow.sh 7.31147 A.txt",
+			token: "11.31147",
+			command: "bash slow.sh 11.31147 A.txt",
 			markers: ["A.txt"],
-			seconds: 7.31147,
+			seconds: 11.31147,
 		},
 		{
 			name: "windows stop: timed-out background scripts (&, the B4 form) are gone and their work is not done",
-			token: "7.32253",
-			command: "for i in 1 2 3; do bash slow.sh 7.32253 B.$i.txt & done; wait",
+			token: "11.32253",
+			command: "for i in 1 2 3; do bash slow.sh 11.32253 B.$i.txt & done; wait",
 			markers: ["B.1.txt", "B.2.txt", "B.3.txt"],
-			seconds: 7.32253,
+			seconds: 11.32253,
 		},
 		{
 			// The shell exits at once; the program keeps writing, so the tool waits for it until the time limit.
 			name: "windows stop: a background program that outlived its shell is gone",
-			token: "9.04417",
-			command: "bash tick.sh 9.04417 C.txt &",
+			token: "14.04417",
+			command: "bash tick.sh 14.04417 C.txt &",
 			markers: ["C.txt"],
-			seconds: 7,
+			seconds: 11,
 		},
 	];
+	// The programs run about 11 s, so a leftover is still running when it is looked for 3 s after the tool
+	// returned. The first PowerShell process listing on a fresh Windows runner takes seconds: warm it up.
+	processesWith("rtx-smoke-warm-up");
 	const pending = [];
 	for (const form of forms) {
 		serverMode = "timeout-tool";
