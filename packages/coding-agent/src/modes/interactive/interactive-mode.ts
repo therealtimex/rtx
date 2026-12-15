@@ -3935,6 +3935,13 @@ export class InteractiveMode {
 				// Keep editor active; submissions are queued during compaction.
 				this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
+					// RealTimeX (rtx/CUSTOMIZATIONS.md): while a run is going, Escape stops the run, not only its
+					// compaction, and puts queued messages back in the editor, as Escape does while rtx works.
+					// Decided at the keypress. With nothing running (/compact), it cancels only the compaction.
+					if (RTX_CUSTOMIZATIONS && this.session.isStreaming) {
+						this.restoreQueuedMessagesToEditor({ abort: true });
+						return;
+					}
 					this.session.abortCompaction();
 				};
 				const colorFn = isEmbeddedStatus(this.editor)
