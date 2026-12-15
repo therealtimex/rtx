@@ -11,7 +11,8 @@
 // error, at a crash, at the next start, in the model list, in settings, by /logout, or when no key is
 // set. It also checks the state signals rtx writes for the desktop app (ADR-3759): nothing without
 // REALTIMEX_RTX_SIGNALS_PATH; with it, ready, turn_start and turn_end with the user message's entry id,
-// for a normal, a failed, a retried, a steered and a stopped turn. The
+// for a normal, a failed, a retried, a steered and a stopped turn. Esc during an automatic compaction
+// stops the run, and during /compact cancels only the compaction (app #3847). The
 // checks in a real terminal need python3 and do not run on Windows.
 //
 // Usage: node rtx/test/smoke.mjs <packed rtx dir> [--expect-version <x.y.z>]
@@ -20,7 +21,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const rtxDir = resolve(process.argv[2] ?? "");
 const expectVersionIndex = process.argv.indexOf("--expect-version");
@@ -76,7 +77,34 @@ const server = createServer((request, response) => {
 			return;
 		}
 		const base = { id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: parsed?.model };
-		if (serverMode === "tool" && !(parsed?.messages ?? []).some((message) => message.role === "tool")) {
+		if (serverMode === "compact") {
+			// A compaction's summary request is held open until rtx goes away, as a slow Local model's is. The
+			// tool call reports a context over the threshold, so rtx compacts before its next request.
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			if (isCompactionRequest({ body: parsed })) {
+				response.flushHeaders();
+				return;
+			}
+			const send = (chunk) => response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+			const usage = (promptTokens) => ({ prompt_tokens: promptTokens, completion_tokens: 10, total_tokens: promptTokens + 10 });
+			const toolRan = (parsed?.messages ?? []).some((message) => message.role === "tool");
+			if (!toolRan && userTexts({ body: parsed }).at(-1) === COMPACT_TOOL_PROMPT) {
+				const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "echo compact-me" }) } };
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+				send({ ...base, choices: [], usage: usage(COMPACT_CONTEXT_WINDOW - 1000) });
+			} else {
+				// A seed's answer is long, so a compaction has history to summarize; one after the tool is short.
+				const text = toolRan ? "Done after the tool." : `Seed answer ${"lorem ipsum ".repeat(200)}`;
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+				send({ ...base, choices: [], usage: usage(1000) });
+			}
+			response.write("data: [DONE]\n\n");
+			response.end();
+			return;
+		}
+		if (serverMode === "tool" &&!(parsed?.messages ?? []).some((message) => message.role === "tool")) {
 			// First a tool call that takes a few seconds, so that a test can type while the tool runs.
 			response.writeHead(200, { "content-type": "text/event-stream" });
 			const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "sleep 3" }) } };
@@ -227,6 +255,15 @@ function systemPromptOf(request) {
 	if (typeof first.content === "string") return first.content;
 	return Array.isArray(first.content) ? first.content.map((part) => part.text ?? "").join("") : undefined;
 }
+
+// A compaction's summary request, told apart by its system prompt (pi's SUMMARIZATION_SYSTEM_PROMPT).
+function isCompactionRequest(request) {
+	return (systemPromptOf(request) ?? "").startsWith("You are a context summarization assistant");
+}
+
+// The compaction checks (app #3847): the model's context window, and the prompt whose tool call fills it.
+const COMPACT_CONTEXT_WINDOW = 16000;
+const COMPACT_TOOL_PROMPT = "Run the tool";
 
 function userTexts(request) {
 	return (request?.body?.messages ?? [])
@@ -561,6 +598,7 @@ async function main() {
 
 	if (canDriveTerminal()) {
 		await signalTerminalChecks({ env, work, project });
+		await compactionTerminalChecks({ env, work, agentDir, project });
 		await terminalChecks({ env, work, agentDir, project });
 	} else if (process.platform === "win32") {
 		console.log("skip the terminal checks (no pseudo-terminal on Windows)");
@@ -981,6 +1019,101 @@ async function signalTerminalChecks({ env, work, project }) {
 			foldEnds[0].text === "Answer to Second question." &&
 			JSON.stringify(foldEnds[0].foldedIds) === JSON.stringify([toolStart.id]),
 		{ error: fold.error?.slice(0, 300), kinds: signalKinds(folded), ends: foldEnds, screen: (fold.steer?.text ?? "").slice(-300) },
+	);
+}
+
+// Esc during a compaction (app #3847). Inside a run Esc stops the run, not only the compaction; the app's
+// Stop is this Esc. With nothing running (/compact) it cancels only the compaction. Every summary request
+// is held open, so the compaction is still going when Esc arrives.
+async function compactionTerminalChecks({ env, work, agentDir, project }) {
+	const compactAgentDir = join(work, "agent-compact");
+	mkdirSync(compactAgentDir, { recursive: true });
+	const models = JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8"));
+	const cloudProvider = models.providers["realtimex-cloud"];
+	cloudProvider.models = [
+		{ ...cloudProvider.models[0], id: "compact-model", name: "Compact model", contextWindow: COMPACT_CONTEXT_WINDOW, maxTokens: 1000 },
+	];
+	writeFileSync(join(compactAgentDir, "models.json"), JSON.stringify(models));
+	writeFileSync(
+		join(compactAgentDir, "settings.json"),
+		JSON.stringify({
+			defaultProvider: "realtimex-cloud",
+			defaultModel: "compact-model",
+			defaultThinkingLevel: "off",
+			retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
+			compaction: { enabled: true, reserveTokens: 2000, keepRecentTokens: 200 },
+		}),
+	);
+	const session = join(work, "sessions-compact", "33333333-3333-4333-8333-333333333333.jsonl");
+	mkdirSync(dirname(session), { recursive: true });
+	const compactEnv = { ...env, COLUMNS: "200", LINES: "60", RTX_CODING_AGENT_DIR: compactAgentDir };
+	const summary = (entries) => entries.map((entry) => entry.customType ?? entry.message?.stopReason ?? entry.message?.role ?? entry.type);
+	const isMessage = (entry) => entry.type === "message";
+
+	serverMode = "compact";
+	// History for a compaction to summarize: two long answers, each reporting a small context.
+	for (const seed of ["Seed one", "Seed two"]) await run(["--session", session, "-p", "--", seed], compactEnv, project);
+	requests.splice(0);
+	const seeded = existsSync(session) ? readSession(session).length : 0;
+
+	const auto = await runTui(["--session", session], compactEnv, project, [
+		{ label: "start", until: "compact-model", timeout: 60, settle: 1 },
+		{ label: "run", send: `${COMPACT_TOOL_PROMPT}\r`, until: "Auto-compacting", timeout: 60, settle: 1 },
+		// Long enough for the request rtx would send next if the run went on.
+		{ label: "stop", send: "\x1b", until: "Auto-compaction cancelled", timeout: 15, settle: 4 },
+	]);
+	const autoSent = requests.splice(0);
+	if (auto.error) {
+		check("compaction: the interactive terminal runs", false, auto.error.slice(0, 400));
+		serverMode = "ok";
+		return;
+	}
+	const afterAuto = existsSync(session) ? readSession(session) : [];
+	const runEntries = afterAuto.slice(seeded);
+	const firstCompaction = autoSent.findIndex(isCompactionRequest);
+	check(
+		"Esc during an automatic compaction ends the run: the compaction request is the server's last, the session ends with an aborted message and one rtx-run-settled { aborted: true }",
+		seeded > 0 &&
+			auto.run?.matched === true &&
+			auto.stop?.matched === true &&
+			firstCompaction > 0 &&
+			autoSent.slice(firstCompaction).every(isCompactionRequest) &&
+			!autoSent.some((request) => (request.body?.messages ?? []).some((message) => message.role === "tool") && !isCompactionRequest(request)) &&
+			afterAuto.at(-2)?.message?.stopReason === "aborted" &&
+			settledEntries(runEntries).length === 1 &&
+			afterAuto.at(-1)?.customType === "rtx-run-settled" &&
+			afterAuto.at(-1)?.data?.aborted === true,
+		{
+			seeded,
+			requests: autoSent.map((request) => (isCompactionRequest(request) ? "compaction" : (userTexts(request).at(-1) ?? "").slice(0, 20))),
+			run: summary(runEntries),
+			screen: (auto.stop?.text ?? auto.run?.text ?? "").slice(-400),
+		},
+	);
+
+	const manual = await runTui(["--session", session], compactEnv, project, [
+		{ label: "start", until: "compact-model", timeout: 60, settle: 1 },
+		{ label: "compact", send: "/compact\r", until: "Compacting context", timeout: 30, settle: 1 },
+		{ label: "cancel", send: "\x1b", until: "Compaction cancelled", timeout: 15, settle: 3 },
+	]);
+	const manualSent = requests.splice(0);
+	serverMode = "ok";
+	const afterManual = existsSync(session) ? readSession(session) : [];
+	check(
+		"Esc during /compact cancels only the compaction",
+		!manual.error &&
+			manual.compact?.matched === true &&
+			manual.cancel?.matched === true &&
+			manualSent.length > 0 &&
+			manualSent.every(isCompactionRequest) &&
+			afterManual.filter(isMessage).length === afterAuto.filter(isMessage).length &&
+			!afterManual.some((entry) => entry.type === "compaction"),
+		{
+			error: manual.error?.slice(0, 300),
+			requests: manualSent.map((request) => (isCompactionRequest(request) ? "compaction" : (userTexts(request).at(-1) ?? "").slice(0, 20))),
+			added: summary(afterManual.slice(afterAuto.length)),
+			screen: (manual.cancel?.text ?? manual.compact?.text ?? "").slice(-400),
+		},
 	);
 }
 
