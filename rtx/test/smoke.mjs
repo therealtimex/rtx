@@ -588,7 +588,10 @@ async function main() {
 	requests.splice(0);
 	check(
 		"with no key, the provider help does not suggest /login",
-		result.code !== 0 && /No API key found/.test(result.stderr) && !result.stderr.includes("/login"),
+		result.code !== 0 &&
+			/No API key found/.test(result.stderr) &&
+			result.stderr.includes("rtx gets its providers from the RealTimeX app") &&
+			!result.stderr.includes("/login"),
 		result.stderr.slice(0, 300),
 	);
 
