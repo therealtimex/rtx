@@ -11,6 +11,7 @@ import {
 } from "../../rtx/windows-stop.ts";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
+	cacheShellConfig,
 	getShellConfig,
 	getShellEnv,
 	killProcessTree,
@@ -231,7 +232,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * standard local shell behavior while wrapping or rewriting commands.
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
-	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath));
+	return createLocalShellOperations(
+		"bash",
+		cacheShellConfig(() => getShellConfig(options?.shellPath)),
+	);
 }
 
 export interface BashSpawnContext {

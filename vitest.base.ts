@@ -1,3 +1,4 @@
+import { globSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
@@ -38,10 +39,26 @@ export const workspaceSourcePaths = {
 	agentIndex: fileURLToPath(new URL("./packages/agent/src/index.ts", import.meta.url)),
 	codemodeIndex: fileURLToPath(new URL("./packages/codemode/src/index.ts", import.meta.url)),
 	codemodeDeclarations: fileURLToPath(new URL("./packages/codemode/src/declarations.ts", import.meta.url)),
+	codemodeDiscovery: fileURLToPath(new URL("./packages/codemode/src/discovery.ts", import.meta.url)),
 	codemodeSource: fileURLToPath(new URL("./packages/codemode/src/source.ts", import.meta.url)),
 	codingAgentIndex: fileURLToPath(new URL("./packages/coding-agent/src/index.ts", import.meta.url)),
 	tuiIndex: fileURLToPath(new URL("./packages/tui/src/index.ts", import.meta.url)),
 } as const;
+
+/**
+ * The test files under `root` matching `include` that need a fresh module graph: those that mock modules
+ * (`vi.mock`, `vi.doMock`), whose mocks a worker shared by several files (`isolate: false`) would keep for the files
+ * after them, and those that say so in a line `// vitest: isolated (<why>)` (they rely on module state no other file
+ * touched). They run isolated in a project of their own and the rest share workers; a file moves by itself.
+ */
+export function isolatedTestFiles(root: string, include: readonly string[]): string[] {
+	return globSync([...include], { cwd: root, exclude: (file) => file.includes("node_modules") }).filter((file) =>
+		/\bvi\.(?:mock|doMock)\(|^\/\/ vitest: isolated\b/m.test(readFileSync(`${root}/${file}`, "utf8")),
+	);
+}
+
+/** The setup file that resets the process between test files sharing a worker (`vitest.shared-setup.ts`). */
+export const SHARED_WORKER_SETUP = fileURLToPath(new URL("./vitest.shared-setup.ts", import.meta.url));
 
 export default defineConfig({
 	resolve: {
@@ -91,6 +108,7 @@ export default defineConfig({
 			{ find: /^@earendil-works\/pi-agent-core$/, replacement: workspaceSourcePaths.agentIndex },
 			{ find: /^@earendil-works\/pi-codemode$/, replacement: workspaceSourcePaths.codemodeIndex },
 			{ find: /^@earendil-works\/pi-codemode\/declarations$/, replacement: workspaceSourcePaths.codemodeDeclarations },
+			{ find: /^@earendil-works\/pi-codemode\/discovery$/, replacement: workspaceSourcePaths.codemodeDiscovery },
 			{ find: /^@earendil-works\/pi-codemode\/source$/, replacement: workspaceSourcePaths.codemodeSource },
 			{ find: /^@earendil-works\/pi-tui$/, replacement: workspaceSourcePaths.tuiIndex },
 		],

@@ -49,6 +49,8 @@ const requests = [];
 let serverMode = "ok";
 const SLOW_ANSWER_MS = 4000;
 let timeoutToolCommand = "";
+let pathToolCalls = [];
+let pathToolResults = [];
 let timeoutToolResult;
 
 const server = createServer((request, response) => {
@@ -110,6 +112,25 @@ const server = createServer((request, response) => {
 			const call = { index: 0, id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "sleep 3" }) } };
 			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] })}\n\n`);
 			response.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+			response.write("data: [DONE]\n\n");
+			response.end();
+			return;
+		}
+		if (serverMode === "path-tools") {
+			// One file tool call per request, in order, then a plain answer.
+			const done = (parsed?.messages ?? []).filter((message) => message.role === "tool");
+			const next = pathToolCalls[done.length];
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			const send = (chunk) => response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+			if (next) {
+				const call = { index: 0, id: `call_${done.length + 1}`, type: "function", function: { name: next.name, arguments: JSON.stringify(next.args) } };
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+			} else {
+				pathToolResults = done.map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)));
+				send({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Noted." }, finish_reason: null }] });
+				send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+			}
 			response.write("data: [DONE]\n\n");
 			response.end();
 			return;
@@ -489,6 +510,8 @@ async function main() {
 		);
 	}
 
+	await copiedAtChecks({ env, work, project, cloud });
+
 	result = await run(["--provider", "realtimex-local", "--model", "local-model", "-p", "Say hi"], env, project);
 	sent = requests.splice(0);
 	check(
@@ -610,6 +633,45 @@ async function main() {
 	rmSync(work, { recursive: true, force: true });
 	console.log(`\n${passed} passed, ${failures.length} failed`);
 	process.exit(failures.length === 0 ? 0 : 1);
+}
+
+/**
+ * RealTimeX app #4204: the app names files as `@/absolute/path` in its messages. A file tool call that copied the
+ * `@` reaches the real file, and a folder that really is named `@types` stays reachable.
+ */
+async function copiedAtChecks({ env, work, project, cloud }) {
+	const outside = join(work, "copied-at");
+	const file = join(outside, "a.txt");
+	const created = join(outside, "new.txt");
+	mkdirSync(outside, { recursive: true });
+	mkdirSync(join(project, "at-src"), { recursive: true });
+	mkdirSync(join(project, "@types"), { recursive: true });
+	writeFileSync(file, "ABSOLUTE-FILE\n");
+	writeFileSync(join(project, "at-src", "b.txt"), "RELATIVE-FILE\n");
+	writeFileSync(join(project, "@types", "c.d.ts"), "AT-TYPES-FILE\n");
+	pathToolCalls = [
+		{ name: "read", args: { path: `@${file}` } },
+		{ name: "edit", args: { path: `@${file}`, edits: [{ oldText: "ABSOLUTE-FILE", newText: "EDITED-FILE" }] } },
+		{ name: "write", args: { path: `@${created}`, content: "CREATED-FILE\n" } },
+		{ name: "read", args: { path: "@at-src/b.txt" } },
+		{ name: "read", args: { path: "@types/c.d.ts" } },
+	];
+	pathToolResults = [];
+	serverMode = "path-tools";
+	const result = await run([...cloud, "-p", "Use the files"], env, project);
+	serverMode = "ok";
+	requests.splice(0);
+	const [read = "", , , relative = "", types = ""] = pathToolResults;
+	check(
+		"a file tool given @/absolute/path uses the real file, for read, edit and write",
+		read.includes("ABSOLUTE-FILE") &&
+			readFileSync(file, "utf8") === "EDITED-FILE\n" &&
+			existsSync(created) &&
+			!existsSync(join(project, "@")),
+		{ result, pathToolResults },
+	);
+	check("a file tool given @folder/file finds folder/file", relative.includes("RELATIVE-FILE"), { relative });
+	check("a file tool still reaches a real folder named @types", types.includes("AT-TYPES-FILE"), { types });
 }
 
 // Processes alive now whose command line contains `token`. Test-only; speed does not matter here. Throws

@@ -7,9 +7,10 @@
 // Upstream files call into this file only where they must; each call site is listed in
 // rtx/CUSTOMIZATIONS.md and checked by rtx/test/smoke.mjs.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { getPackageJsonPath } from "../config.ts";
+import { resolvePath } from "../utils/paths.ts";
 
 function readSwitch(): boolean {
 	try {
@@ -101,3 +102,21 @@ export function rtxGuardAutocomplete(provider: AutocompleteProvider): Autocomple
 /** The first line of the help shown when no provider is set up, in place of upstream's `/login` advice. */
 export const RTX_PROVIDER_HELP =
 	"rtx gets RealTimeX Cloud and RealTimeX Local from the RealTimeX app. To add another provider, see:";
+
+/**
+ * A path given to a file tool, without a leading `@` that a model copied from the prompt. The RealTimeX app
+ * names files as `@/absolute/path` in its messages (app #4204), and some models copy the `@` into the tool call.
+ * As written, `read` and `edit` would then find nothing and `write` would report success for a new file under
+ * `<cwd>/@/`. The `@` stays when the path's first name really exists with it, such as a project's `@types`
+ * folder; when more names follow, that entry must be a folder, so a file `@src` does not hide `src/a.ts`.
+ * `@/…` is always the path after the `@`. Callers check the switch.
+ */
+export function rtxWithoutCopiedAt(filePath: string, cwd: string): string {
+	if (!filePath.startsWith("@") || filePath.length === 1) return filePath;
+	const firstName = filePath.split(/[\\/]/, 1)[0]!;
+	if (firstName.length > 1) {
+		const entry = statSync(resolvePath(firstName, cwd), { throwIfNoEntry: false });
+		if (entry && (filePath.length === firstName.length || entry.isDirectory())) return filePath;
+	}
+	return filePath.slice(1);
+}

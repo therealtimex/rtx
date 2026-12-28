@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { createPlugins } from "@earendil-works/chord/plugins";
 import { num, str } from "@earendil-works/pi-schema";
 import { BACKGROUND_CONTEXT, follow, method, param, remote, serverHost, sessionHost, statusOf } from "@p2/app/v1";
 import { CHAT_PARTICIPANT, Chat } from "../../plugins/chat/contract.ts";
 import { SESSIONS_OWNER, Sessions } from "../../plugins/sessions/contract.ts";
 import { SessionStatus } from "../../plugins/status/contract.ts";
+import { devControl } from "../../src/hosts/dev.ts";
+import { LoadedModules } from "../../src/hosts/dev-modules.ts";
 import type { Host } from "../../src/runtime/chord.ts";
 import type { DevCommand, DevStatus } from "../../src/runtime/dev-protocol.ts";
 import { Browser, browserTests } from "./browser.ts";
@@ -25,6 +30,32 @@ import {
 	until,
 	webAssets,
 } from "./helpers.ts";
+
+/** `npm run reload -- <args>` in `project` against the supervisor of `dataDir`: its exit code and output. */
+function reloadCli(project: string, dataDir: string, args: string[] = []): Promise<{ code: number; output: string }> {
+	return new Promise((resolve, reject) => {
+		const command = spawn("npm", ["run", "reload", "--", ...args], {
+			cwd: project,
+			env: { ...process.env, P2_DATA_DIR: dataDir },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let output = "";
+		command.stdout.on("data", (chunk: Buffer) => {
+			output += chunk.toString();
+		});
+		command.stderr.on("data", (chunk: Buffer) => {
+			output += chunk.toString();
+		});
+		command.on("error", reject);
+		command.on("close", (code) => resolve({ code: code ?? 1, output }));
+	});
+}
+
+/** `text` with its one `from` replaced by `to`: a patch of a copied source file whose target moved fails the case. */
+function patched(text: string, from: string, to: string): string {
+	assert.equal(text.split(from).length, 2, `the patched file has one ${JSON.stringify(from)}`);
+	return text.replace(from, to);
+}
 
 /** Local owner sessions of a dev server by port (each restart listens on a new one), signed in on first use. */
 function localOwners(dataDir: string): (port: number) => Promise<LocalOwner> {
@@ -218,23 +249,7 @@ test(
 					body: JSON.stringify(command),
 				});
 			};
-			const cli = (args: string[] = []): Promise<{ code: number; output: string }> =>
-				new Promise((resolve, reject) => {
-					const command = spawn("npm", ["run", "reload", "--", ...args], {
-						cwd: project,
-						env: { ...process.env, P2_DATA_DIR: join(directory, "data") },
-						stdio: ["ignore", "pipe", "pipe"],
-					});
-					let output = "";
-					command.stdout.on("data", (chunk: Buffer) => {
-						output += chunk.toString();
-					});
-					command.stderr.on("data", (chunk: Buffer) => {
-						output += chunk.toString();
-					});
-					command.on("error", reject);
-					command.on("close", (code) => resolve({ code: code ?? 1, output }));
-				});
+			const cli = (args: string[] = []) => reloadCli(project, join(directory, "data"), args);
 			assert.equal((await stat(join(directory, "data/dev.sock"))).mode & 0o777, 0o600);
 			// New/unloaded files do not count, and a loaded runtime edit disappears on exact-content revert.
 			assert.equal((await devState()).restartNeeded, false);
@@ -631,7 +646,7 @@ test(
 	},
 );
 
-test("a forced dev restart reaps locked workers before resuming their stores", DEV_CASE, async (t) => {
+test("forced restarts reap locked workers before resuming their stores and end a hung reload", DEV_CASE, async (t) => {
 	const directory = await mkdtemp(join(tmpdir(), "p2-dev-forced-restart-"));
 	const project = join(directory, "apps/p2");
 	const dataDir = join(directory, "data");
@@ -640,22 +655,29 @@ test("a forced dev restart reaps locked workers before resuming their stores", D
 		await cp(new URL(`../../${name}`, import.meta.url), join(project, name), { recursive: true });
 	for (const name of ["package.json", "tsconfig.json"])
 		await copyFile(new URL(`../../${name}`, import.meta.url), join(project, name));
-	await copyFile(new URL("../../scripts/dev.mjs", import.meta.url), join(project, "scripts/dev.mjs"));
+	for (const script of ["dev.mjs", "reload.mjs"])
+		await copyFile(new URL(`../../scripts/${script}`, import.meta.url), join(project, "scripts", script));
 	await symlink(new URL("../../node_modules", import.meta.url).pathname, join(project, "node_modules"));
 	for (const name of ["packages", "node_modules", "tsconfig.json", "tsconfig.base.json"])
 		await symlink(new URL(`../../../../${name}`, import.meta.url).pathname, join(directory, name));
 
 	// The old server misses its shutdown deadline before SessionHosts.close, and its worker ignores IPC disconnect.
-	// This reproduces a detached lock owner that only the supervisor can reap.
+	// This reproduces a detached lock owner that only the supervisor can reap. And a dev command the server never
+	// answers, for the restart that ends it.
 	const serverEntry = join(project, "src/hosts/server.ts");
+	const hangOnce = (flag: string) =>
+		`if (testExists(join(dataDir, "${flag}"))) { testRm(join(dataDir, "${flag}")); await new Promise<void>(() => {}); }`;
 	await writeFile(
 		serverEntry,
-		(await readFile(serverEntry, "utf8"))
-			.replace('import { mkdirSync } from "node:fs";', 'import { existsSync, mkdirSync, rmSync } from "node:fs";')
-			.replace(
-				"\t\t\t\tawait hosts.close();",
-				'\t\t\t\tif (existsSync(join(dataDir, "test-hang-close"))) { rmSync(join(dataDir, "test-hang-close")); await new Promise<void>(() => {}); }\n\t\t\t\tawait hosts.close();',
+		patched(
+			patched(
+				`import { existsSync as testExists, rmSync as testRm } from "node:fs";\n${await readFile(serverEntry, "utf8")}`,
+				"await workers.close(BACKGROUND_CONTEXT);",
+				`${hangOnce("test-hang-close")}\n\t\t\t\tawait workers.close(BACKGROUND_CONTEXT);`,
 			),
+			"result = await execute(parseDevCommand(message.command));",
+			`${hangOnce("test-hang-reload")}\n\t\t\t\t\tresult = await execute(parseDevCommand(message.command));`,
+		),
 	);
 	const workerEntry = join(project, "src/hosts/worker.ts");
 	await writeFile(
@@ -747,6 +769,21 @@ test("a forced dev restart reaps locked workers before resuming their stores", D
 		);
 		assert.equal(view?.entries.filter((entry) => entry.kind === "p2.input").length, 1);
 		assert.doesNotMatch(log, /cannot resume .*locked/);
+
+		// No command has a deadline, and a restart is always taken: it ends a reload the server never answers.
+		await writeFile(join(dataDir, "test-hang-reload"), "hang once");
+		const hung = reloadCli(project, dataDir);
+		await poll(
+			async () => !(await stat(join(dataDir, "test-hang-reload")).catch(() => undefined)),
+			"the reload sent",
+		);
+		const restarted = await reloadCli(project, dataDir, ["--restart"]);
+		assert.equal(restarted.code, 0, restarted.output);
+		assert.match(restarted.output, /Restarted server/);
+		const ended = await hung;
+		assert.equal(ended.code, 1);
+		assert.match(ended.output, /Reload refused: Dev server exited/);
+		await poll(() => ports().length === 3, "the restart's server");
 	} catch (error) {
 		console.error(log);
 		throw error;
@@ -766,4 +803,90 @@ test("a forced dev restart reaps locked workers before resuming their stores", D
 		}
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("a plugin whose file the adopted TUI bundle read holds other bytes is dirty until they are back, a terminal-only one too", async (t) => {
+	const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	// `quiet` has only a TUI facet: Chord's discovery leaves it out (no facet of its kinds), p2 bundles it.
+	await writeFile(join(root, "package.json"), JSON.stringify({ chord: { plugins: ["*", "!quiet"] } }));
+	for (const name of ["chat", "quiet"]) {
+		await mkdir(join(root, name));
+		await pluginPackage(join(root, name));
+		await writeFile(join(root, name, "tui.ts"), "export const tui = 1;");
+	}
+	await writeFile(join(root, "chat/server.ts"), 'export default "server";');
+	const plugins = createPlugins(
+		{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+		BACKGROUND_CONTEXT,
+	);
+	t.after(() => plugins.close());
+	await plugins.scripts("server", BACKGROUND_CONTEXT);
+	const hash = createHash("sha256").update("export const tui = 1;").digest("hex");
+	const read = ["chat", "quiet"].map((plugin) => ({ plugin, file: join(root, plugin, "tui.ts"), hash }));
+	const dev = devControl({
+		plugins,
+		reload: async () => ({ plugins: [], value: undefined }),
+		runtimeDirectory: root,
+		setChanges: () => [],
+		tuiInputs: () => read,
+	});
+	assert.deepEqual(dev.status().dirty, []);
+	// Chord builds no TUI facet: its marks never name these edits.
+	for (const plugin of ["chat", "quiet"]) await writeFile(join(root, plugin, "tui.ts"), "export const tui = 2;");
+	await plugins.changedBase(BACKGROUND_CONTEXT);
+	assert.deepEqual(plugins.state.value.dirty, []);
+	assert.deepEqual(dev.status().dirty, ["chat", "quiet"]);
+	await writeFile(join(root, "chat/tui.ts"), "export const tui = 1;");
+	await rm(join(root, "quiet/tui.ts"));
+	assert.deepEqual(dev.status().dirty, ["quiet"]);
+});
+
+test(
+	"a TUI input replaced by a pipe is a change, read without waiting for a writer",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-pipe-")));
+		t.after(() => rm(root, { recursive: true, force: true }));
+		const file = join(root, "tui.ts");
+		execFileSync("mkfifo", [file]);
+		const plugins = createPlugins(
+			{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+			BACKGROUND_CONTEXT,
+		);
+		t.after(() => plugins.close());
+		const dev = devControl({
+			plugins,
+			reload: async () => ({ plugins: [], value: undefined }),
+			runtimeDirectory: root,
+			setChanges: () => [],
+			tuiInputs: () => [{ plugin: "chat", file, hash: "the bytes it read" }],
+		});
+		assert.deepEqual(dev.status().dirty, ["chat"]);
+	},
+);
+
+test("a status read reads and hashes the adopted TUI inputs once, also when the restart files changed", async (t) => {
+	const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-once-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const plugins = createPlugins(
+		{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+		BACKGROUND_CONTEXT,
+	);
+	t.after(() => plugins.close());
+	let reads = 0;
+	const loadedModules = new LoadedModules(new Map([[join(root, "runtime.ts"), "the bytes it loaded"]]));
+	const dev = devControl({
+		plugins,
+		reload: async () => ({ plugins: [], value: undefined }),
+		runtimeDirectory: root,
+		loadedModules,
+		setChanges: () => [],
+		tuiInputs: () => {
+			reads++;
+			return [{ plugin: "chat", file: join(root, "tui.ts"), hash: "the bytes it read" }];
+		},
+	});
+	const status = dev.status();
+	assert.deepEqual([status.restartNeeded, status.dirty, reads], [true, ["chat"], 1]);
 });
