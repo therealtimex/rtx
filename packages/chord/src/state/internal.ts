@@ -3,6 +3,7 @@
 
 export { Batch, type BatchError, type Delivered } from "./batch.ts";
 export { Derive, type DeriveInput, type DeriveSource } from "./derive.ts";
+export { FirstOutcomes } from "./first-outcomes.ts";
 export { followValue } from "./follow.ts";
 export { type Demand, type FramedOwner, FramedSource } from "./framed.ts";
 export {
@@ -15,12 +16,12 @@ export {
 export {
 	Constant,
 	type Dependent,
-	handedOut,
 	NONE_START,
 	notReady,
 	openWhenValued,
 	Source,
 	type Subscriber,
+	startable,
 	valueless,
 	type WatchStart,
 } from "./watchable.ts";

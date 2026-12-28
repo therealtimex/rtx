@@ -2,9 +2,12 @@ import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context, withCancel, withTelemetry } from "../../src/context/index.ts";
 import {
+	type Address,
 	arr,
+	type Contract,
 	evolve,
 	hostKind,
+	type IntegerSchema,
 	int,
 	local,
 	method,
@@ -54,6 +57,7 @@ import {
 	Notes,
 	PlacedNotes,
 	partValue,
+	pendingWatch,
 	RawPeer,
 	rawParent,
 	rawProvider,
@@ -95,10 +99,10 @@ forEachCodec(() => {
 			});
 		});
 
-		it("gone: the reference ends, its pending calls reject with the error", async () => {
+		it("gone: the reference ends keeping its last values (read or not), its pending calls reject with the error", async () => {
 			const { client, peer } = await rawProvider();
 			const got = client.get(Notes, { session: "S1" }, context);
-			const hold = await bindNext(peer);
+			const hold = await bindNext(peer, [{ text: "a" }]);
 			const notes = await got;
 			const watch = await notes.notes.watch(context);
 			const call = notes.wait(context);
@@ -110,7 +114,9 @@ forEachCodec(() => {
 			});
 			expect(await rejection(call)).toEqual({ code: "released", reason: "ended", message: "app.notes(S1): ended" });
 			expect(await watch.closed).toEqual({ kind: "ended" });
-			expect(() => notes.count.value).toThrow("app.notes(S1): ended");
+			// Watched and unread alike: what the replicas had when the hold went.
+			expect([notes.notes.value, notes.count.value]).toEqual([[{ text: "a" }], 1]);
+			expect(notes.state.value).toMatchObject({ kind: "ended", error: { message: "app.notes(S1): ended" } });
 		});
 
 		it("two references from one host with one key share one hold; another key is another hold", async () => {
@@ -209,7 +215,7 @@ forEachCodec(() => {
 					version: 1,
 					params: {},
 					hostAddress: () => Server(),
-					state: Object.fromEntries(names.map((name) => [name, int()])) as Record<string, ReturnType<typeof int>>,
+					state: Object.fromEntries(names.map((name) => [name, int()])) as Record<string, IntegerSchema>,
 				});
 				const { client, peer } = await rawProvider();
 				try {
@@ -529,7 +535,7 @@ forEachCodec(() => {
 
 	describe("GC of a released remote reference", () => {
 		it("a released reference retained by the test keeps no hold, replica or object", async () => {
-			const { server, client } = await linked((h) => void serveNotes(h));
+			const { server, client, errors } = await linked((h) => void serveNotes(h));
 			const { notes, refs } = await (async () => {
 				const made = remoteObjects.length;
 				const notes = await client.get(Notes, { session: "S1" }, context);
@@ -539,6 +545,8 @@ forEachCodec(() => {
 				await transported();
 				return { notes, refs };
 			})();
+			// What the hosts reported: an error's unformatted stack would keep what threw it.
+			expect(errors).toEqual({ server: [], client: [] });
 			await expectCollected(...refs);
 			expect([notes, server, client]).toBeDefined();
 		});
@@ -551,7 +559,7 @@ forEachCodec(() => {
 				state: { half: int() },
 				methods: { set: method(int()) },
 			});
-			const { server, client } = await linked((h) =>
+			const { server, client, errors } = await linked((h) =>
 				h.serve(Halves, (_, _principal, self) => {
 					const doc = self.document(Counter);
 					return {
@@ -584,8 +592,64 @@ forEachCodec(() => {
 				return refs;
 			})();
 			expect(kept).toHaveLength(1);
+			expect(errors.client).toEqual([]);
 			await expectCollected(...refs);
 			expect([server, client]).toBeDefined();
+		});
+	});
+
+	describe("the last state of a reference that went away (ERNDL-1536)", () => {
+		// Astra, round 1: the reference's sources read again after the hold's end had ended the replica.
+		it("a live derive over a remote dependency keeps its input at that dependency's last release", async () => {
+			const { server, client } = await linked((h) => void serveNotes(h));
+			const Reader = local("test.reader", { version: 1, params: {}, members: { plus: int() } });
+			let dependency!: Reference<typeof Notes>;
+			const facet = defineFacet<TestPrincipal>((h) =>
+				h.serve(Reader, (_, self) => {
+					dependency = self.get(Notes, { session: "S1" });
+					return { plus: self.derive([dependency.count], ([n]) => n + 1) };
+				}),
+			);
+			await client.reload([{ name: "@test/reader", facet }], context);
+			const reader = await client.get(Reader, {}, context);
+			expect(reader.plus.value).toBe(1);
+			dependency.release();
+			expect([dependency.count.value, reader.state.value.kind, reader.plus.value]).toEqual([0, "live", 1]);
+			await client.close(context);
+			await server.close(context);
+		});
+
+		it("released, a member failed at the end keeps its own error, the others their values", async () => {
+			const { client, peer } = await rawProvider();
+			const got = client.get(Notes, { session: "S1" }, context);
+			const hold = await bindNext(peer, [{ text: "a" }]);
+			const notes = await got;
+			const failed = [{ member: EDITOR.state.count!, error: wireError(new PluginError("derive", "count threw")) }];
+			peer.send({ kind: "state", holds: [{ hold, members: [], failed, retired: [], fresh: [] }] });
+			await delivered();
+			notes.release();
+			expect(notes.notes.value).toEqual([{ text: "a" }]);
+			expect(() => notes.count.value).toThrow("count threw");
+		});
+
+		it("denied, then released: the last state stays, a retained one keeps no remote object or source (GC)", async () => {
+			const { client, peer } = await rawProvider();
+			const { notes, refs } = await (async () => {
+				const made = remoteObjects.length;
+				const got = client.get(Notes, { session: "S1" }, context);
+				const hold = await bindNext(peer, [{ text: "a" }]);
+				const notes = await got;
+				const source = new WeakRef(resolveWatchable(notes.notes)!);
+				const error = { kind: "chord", error: { code: "forbidden", message: "no access" } } as const;
+				peer.send({ kind: "failed", hold, cause: { kind: "denied", error } });
+				await delivered();
+				expect([notes.count.value, grantOf(notes)]).toEqual([1, NOTES_GRANTED]);
+				notes.release();
+				return { notes, refs: [source, ...remoteObjects.slice(made)] };
+			})();
+			await expectCollected(...refs);
+			expect([notes.notes.value, notes.count.value, grantOf(notes)]).toEqual([[{ text: "a" }], 1, NOTES_GRANTED]);
+			await client.close(context);
 		});
 	});
 
@@ -1259,16 +1323,31 @@ function setX(peer: RawPeer, hold: number, x: number | undefined, grant: "wide" 
 	});
 }
 
-/** What a watch opened now on `member` gives: its value (the last good one when failed), or the rejection. */
-async function opened(member: Watchable<unknown>): Promise<{ opened?: unknown; rejected?: string }> {
-	try {
-		const watch = await member.watch(context);
-		const value = watch.value;
-		await watch.stop();
-		return { opened: value };
-	} catch (error) {
-		return { rejected: (error as Error).message };
+/** What `opened` found: a value, a rejection, or a wait with the failure a read throws meanwhile. */
+type Opened = { readonly opened?: unknown; readonly rejected?: string; readonly waiting?: string };
+
+/**
+ * What a watch asked for now on `member` gives once delivered: its value (the last good one when failed), its
+ * rejection, or, waiting (a member failed with no value to open at, ERNDL-1797), the failure a read of it throws; the
+ * waiting watch is then cancelled.
+ */
+async function opened(member: Watchable<unknown>): Promise<Opened> {
+	const watch = pendingWatch(member);
+	await delivered();
+	const result = watch.result();
+	if (result !== "pending") {
+		await watch.done;
+		// Values are JSON: an error is the rejection.
+		return result instanceof Error ? { rejected: result.message } : { opened: result };
 	}
+	let read = "";
+	try {
+		void member.value;
+	} catch (error) {
+		read = (error as Error).message;
+	}
+	await watch.cancel();
+	return { waiting: read };
 }
 
 describe('references sharing one wire hold (decision "References share one wire hold")', () => {
@@ -1654,8 +1733,307 @@ describe('references sharing one wire hold (decision "References share one wire 
 		});
 	});
 
+	/**
+	 * What each generation's `hostAddress` does now: the session id it places on, or a function that answers the
+	 * address (or throws).
+	 */
+	const placing = new Map<number, string | (() => Address)>();
+	/** The generations whose `hostAddress` ran, in order. */
+	const placements: number[] = [];
+
+	/**
+	 * A copy of the remote type `app.gen` as plugin generation `gen` bundles it: equal name, version and fingerprint
+	 * (its references share one hold), its `hostAddress` that generation's code. `token`, which only that code
+	 * keeps, stands for the generation's scope: collected once nothing keeps the copy.
+	 */
+	function generation(gen: number) {
+		const token = { gen };
+		const Type = remote("app.gen", {
+			version: 1,
+			params: {},
+			hostAddress: () => {
+				placements.push(token.gen);
+				const now = placing.get(token.gen) ?? "s1";
+				return typeof now === "string" ? Session({ id: now }) : now();
+			},
+			state: { text: str() },
+			methods: {},
+		});
+		return { Type, token: new WeakRef(token) };
+	}
+	const GEN = wireNames(generation(-1).Type);
+
+	/** Binds `hold` with `text`: past the link's 64-byte part limit when long, failing its object `too_large`. */
+	const bindGen = (peer: RawPeer, hold: number, text: string): void => {
+		const members = [{ member: GEN.state.text!, value: jsonPart(text) }];
+		peer.send({ kind: "bound", holds: [{ hold, granted: GEN.granted, members, failed: [] }] });
+	};
+
+	/**
+	 * Generations 0 and 1 hold one shared object, failed `too_large/part` (each retries alone from there), on a client
+	 * whose parent link has a 64-byte part limit and records its spans in `telemetry`; `placements` empty.
+	 */
+	async function sharedTooLarge(telemetry?: InMemoryTelemetryContext) {
+		placing.clear();
+		placements.length = 0;
+		const { client, peer } = await rawProvider({ limits: { part: 64 }, telemetry });
+		const [g0, g1] = [generation(0), generation(1)];
+		const refs = [client.hold(g0.Type, {}, context), client.hold(g1.Type, {}, context)] as const;
+		const { hold } = await peer.next("hold");
+		bindGen(peer, hold, "x".repeat(100));
+		await delivered();
+		await peer.next("release");
+		expect([placements, taken(peer, "hold")]).toEqual([[0, 1], 0]);
+		placements.length = 0;
+		return { client, peer, refs, first: g0.token };
+	}
+
+	/** Retries `ref` alone and binds its new hold with `text`; the hold message. */
+	async function retryAlone(peer: RawPeer, ref: Reference<Contract>, text: string) {
+		ref.retry();
+		const held = await peer.next("hold");
+		bindGen(peer, held.hold, text);
+		await waitLive(ref);
+		return held;
+	}
+
+	describe("a shared object keeps no consumer's contract (hot swap)", () => {
+		it("the first generation's contract is collected while a joiner of the second keeps the hold", async () => {
+			placing.clear();
+			const { client, peer } = await rawProvider();
+			const { second, first } = await (async () => {
+				const g0 = generation(0);
+				const a = client.hold(g0.Type, {}, context);
+				bindGen(peer, (await peer.next("hold")).hold, "one");
+				await waitLive(a);
+				const b = client.hold(generation(1).Type, {}, context);
+				expect([b.state.value.kind, taken(peer, "hold")]).toEqual(["live", 0]);
+				a.release();
+				return { second: b, first: g0.token };
+			})();
+			await delivered();
+			await expectCollected(first);
+			expect([second.state.value.kind, second.text.value, taken(peer, "release")]).toEqual(["live", "one", 0]);
+			second.release();
+		});
+
+		it("the first generation retries alone and leaves: the old object keeps the second, not the first's contract", async () => {
+			const { peer, refs, first } = await sharedTooLarge();
+			await (async () => {
+				await retryAlone(peer, refs[0], "zero");
+				expect([placements, refs[1].state.value.kind]).toEqual([[0], "failed"]);
+				refs[0].release();
+			})();
+			await delivered();
+			await expectCollected(first);
+			// The second, still on the old object, retries by its own contract.
+			placements.length = 0;
+			await retryAlone(peer, refs[1], "one");
+			expect([placements, refs[1].text.value]).toEqual([[1], "one"]);
+			refs[1].release();
+		});
+
+		it("the second generation retries alone first: placed by its own contract, the first's collected once it leaves", async () => {
+			const { peer, refs, first } = await sharedTooLarge();
+			await retryAlone(peer, refs[1], "one");
+			expect([placements, refs[0].state.value.kind]).toEqual([[1], "failed"]);
+			refs[0].release();
+			await delivered();
+			await expectCollected(first);
+			expect([refs[1].state.value.kind, refs[1].text.value]).toEqual(["live", "one"]);
+			refs[1].release();
+		});
+
+		it("a repeated retry alone places by the retrying reference's contract each time", async () => {
+			const { peer, refs, first } = await sharedTooLarge();
+			// The private object fails past the limits again: the next retry moves the reference to another one.
+			refs[1].retry();
+			bindGen(peer, (await peer.next("hold")).hold, "x".repeat(100));
+			await delivered();
+			await peer.next("release");
+			expect([placements, refs[1].state.value.kind]).toEqual([[1], "failed"]);
+			refs[0].release();
+			await delivered();
+			await expectCollected(first);
+			placements.length = 0;
+			await retryAlone(peer, refs[1], "one");
+			expect([placements, refs[1].text.value]).toEqual([[1], "one"]);
+			refs[1].release();
+		});
+
+		it("a retry whose placement computes another address holds there: its path and address from one placement", async () => {
+			const { peer, refs } = await sharedTooLarge();
+			placing.set(1, "s2");
+			const moved = await retryAlone(peer, refs[1], "one");
+			const stayed = await retryAlone(peer, refs[0], "zero");
+			expect([moved.address, stayed.address, placements]).toEqual([
+				{ kind: "session", params: { id: "s2" } },
+				{ kind: "session", params: { id: "s1" } },
+				[1, 0],
+			]);
+			for (const ref of refs) ref.release();
+		});
+
+		it("a placement that throws fails only its own generation's retry; the other's retry is placed by its own", async () => {
+			const { peer, refs, first } = await sharedTooLarge();
+			placing.set(0, () => {
+				throw new Error("wrong placement");
+			});
+			await retryAlone(peer, refs[1], "one");
+			expect(placements).toEqual([1]);
+			refs[0].retry();
+			expect([placements, refs[0].state.value, refs[1].state.value.kind]).toEqual([
+				[1, 0],
+				expect.objectContaining({
+					kind: "failed",
+					cause: {
+						kind: "broken",
+						error: expect.objectContaining({ message: expect.stringContaining("wrong placement") }),
+					},
+				}),
+				"live",
+			]);
+			refs[0].release();
+			await delivered();
+			await expectCollected(first);
+			expect(refs[1].text.value).toBe("one");
+			refs[1].release();
+		});
+
+		it("a private retry's hold span names the kind of the host its placement chose; a failed placement's the old one", async () => {
+			const telemetry = new InMemoryTelemetryContext();
+			const { peer, refs } = await sharedTooLarge(telemetry);
+			placing.set(1, () => {
+				throw new Error("no address");
+			});
+			refs[1].retry();
+			placing.set(1, () => Server());
+			const moved = await retryAlone(peer, refs[1], "one");
+			const holds = telemetry.getSpans().filter(({ name }) => name === "chord.hold");
+			expect([moved.address, holds.slice(-2).map(({ attributes }) => attributes)]).toEqual([
+				{ kind: "server", params: {} },
+				[
+					expect.objectContaining({ "address.kind": "session", outcome: "failed" }),
+					expect.objectContaining({ "address.kind": "server", outcome: "bound" }),
+				],
+			]);
+			for (const ref of refs) ref.release();
+		});
+
+		for (const order of ["while the other stays", "as the old object's last"] as const) {
+			it(`a reference released while its retry's placement runs holds nothing (${order})`, async () => {
+				const { peer, refs } = await sharedTooLarge();
+				if (order === "as the old object's last") {
+					await retryAlone(peer, refs[1], "one");
+					placements.length = 0;
+				}
+				placing.set(0, () => {
+					refs[0].release();
+					return Session({ id: "s1" });
+				});
+				refs[0].retry();
+				await delivered();
+				expect([placements, refs[0].state.value.kind, refs[1].state.value.kind, taken(peer, "hold")]).toEqual([
+					[0],
+					"ended",
+					order === "as the old object's last" ? "live" : "failed",
+					0,
+				]);
+				refs[1].release();
+			});
+		}
+
+		it("a reference retried again while its retry's placement runs holds once, by the inner retry", async () => {
+			const { peer, refs } = await sharedTooLarge();
+			let nested = true;
+			placing.set(0, () => {
+				if (nested) {
+					nested = false;
+					refs[0].retry();
+				}
+				return Session({ id: "s1" });
+			});
+			refs[0].retry();
+			const { hold } = await peer.next("hold");
+			bindGen(peer, hold, "zero");
+			await waitLive(refs[0]);
+			await delivered();
+			expect([placements, refs[0].text.value, refs[1].state.value.kind, taken(peer, "hold")]).toEqual([
+				[0, 0],
+				"zero",
+				"failed",
+				0,
+			]);
+			for (const ref of refs) ref.release();
+		});
+	});
+
+	describe("a kept failure keeps no live stack (hot swap)", () => {
+		it("a kept failure keeps nothing of the code that threw it: its stack is text before it is kept", async () => {
+			const { refs } = await sharedTooLarge();
+			// The placement's error is made by a closure over `scope`: its unformatted stack keeps that frame's function.
+			const scope = (() => {
+				const scope = { thrown: 0 };
+				placing.set(0, () => {
+					scope.thrown++;
+					throw new ChordError({ code: "unavailable", message: "no address now" });
+				});
+				return new WeakRef(scope);
+			})();
+			refs[0].retry();
+			placing.delete(0);
+			expect(refs[0].state.value).toMatchObject({ kind: "failed", cause: { kind: "broken" } });
+			await expectCollected(scope);
+			expect(refs[0].state.value).toMatchObject({ cause: { error: { message: "no address now" } } });
+			for (const ref of refs) ref.release();
+		});
+
+		/** What a failing placement throws: a ChordError, an Error (kept as its wrapper's cause), or a ChordError over one. */
+		const thrown: readonly [string, () => Error, string][] = [
+			["a ChordError", () => new ChordError({ code: "unavailable", message: "no address now" }), "no address now"],
+			[
+				"an Error, kept as the cause of its ChordError",
+				() => new Error("no address now"),
+				"app.gen: no address now",
+			],
+			[
+				"a ChordError with an Error as its cause",
+				() => new ChordError({ code: "unavailable", message: "no address now" }, { cause: new Error("below") }),
+				"no address now",
+			],
+		];
+		for (const [what, make, message] of thrown) {
+			for (const which of [0, 1] as const) {
+				it(`a retry whose placement throws ${what} keeps none of its frames (generation ${which} retries)`, async () => {
+					const { refs } = await sharedTooLarge();
+					// Made by a closure over `scope`: an unformatted stack (its own or a cause's) keeps that frame's function.
+					const scope = (() => {
+						const scope = { thrown: 0 };
+						placing.set(which, () => {
+							scope.thrown++;
+							throw make();
+						});
+						return new WeakRef(scope);
+					})();
+					refs[which].retry();
+					placing.delete(which);
+					expect([refs[which].state.value, refs[1 - which].state.value.kind]).toEqual([
+						expect.objectContaining({
+							kind: "failed",
+							cause: { kind: "broken", error: expect.objectContaining({ message }) },
+						}),
+						"failed",
+					]);
+					await expectCollected(scope);
+					expect(refs[which].state.value).toMatchObject({ cause: { error: { message } } });
+					for (const ref of refs) ref.release();
+				});
+			}
+		}
+	});
+
 	describe("seen members", () => {
-		it("a join to a live object with a failed member: its watch rejects with the error, no last value, until a value arrives", async () => {
+		it("a join to a live object with a failed member: no last value, its watch waits until a value arrives", async () => {
 			const { client, peer } = await rawProvider();
 			const a = client.hold(Panel, {}, context) as unknown as Reference<typeof Panel>;
 			const { hold } = await peer.next("hold");
@@ -1664,9 +2042,14 @@ describe('references sharing one wire hold (decision "References share one wire 
 			setX(peer, hold, undefined);
 			await delivered();
 			const b = client.hold(Panel, {}, context) as unknown as Reference<typeof Panel>;
-			expect([await opened(a.x), await opened(b.x)]).toEqual([{ opened: 7 }, { rejected: "x threw" }]);
+			expect([await opened(a.x), await opened(b.x)]).toEqual([{ opened: 7 }, { waiting: "x threw" }]);
+			// A watch asked for meanwhile opens at the first value that arrives (ERNDL-1797).
+			const waiting = b.x.watch(context);
 			setX(peer, hold, 8);
 			await delivered();
+			const watch = await waiting;
+			expect(watch.value).toBe(8);
+			await watch.stop();
 			expect(await opened(b.x)).toEqual({ opened: 8 });
 		});
 
@@ -1695,7 +2078,7 @@ describe('references sharing one wire hold (decision "References share one wire 
 			expect((await opened(by)).opened).toBe(5);
 		});
 
-		it("a join while loading sees nothing of before: the reconnect's snapshot with x failed rejects its watch; the old one starts at 7", async () => {
+		it("a join while loading sees nothing of before: the reconnect's snapshot with x failed has its watch wait; the old one starts at 7", async () => {
 			const { client, peer } = await rawProvider();
 			const a = client.hold(Panel, {}, context) as unknown as Reference<typeof Panel>;
 			bindPanel(peer, (await peer.next("hold")).hold, "wide", { x: 7, y: 1 });
@@ -1707,7 +2090,7 @@ describe('references sharing one wire hold (decision "References share one wire 
 			const next = await rawParent(client);
 			bindPanel(next, (await next.next("hold")).hold, "wide", { y: 2 });
 			await waitLive(b);
-			expect([await opened(a.x), await opened(b.x)]).toEqual([{ opened: 7 }, { rejected: "member threw" }]);
+			expect([await opened(a.x), await opened(b.x)]).toEqual([{ opened: 7 }, { waiting: "member threw" }]);
 		});
 
 		it("failed, then good, then failed again before the joiner's first read: the joiner keeps that value as its own", async () => {
@@ -1755,7 +2138,7 @@ describe('references sharing one wire hold (decision "References share one wire 
 			bindPanel(peer, own, "wide", { y: 2 });
 			await waitLive(b);
 			// x: still unseen (failed at the join, no value since); y: its own.
-			expect(await opened(b.x)).toEqual({ rejected: "member threw" });
+			expect(await opened(b.x)).toEqual({ waiting: "member threw" });
 			setX(peer, own, 3);
 			setX(peer, own, undefined);
 			await delivered();
@@ -1956,7 +2339,6 @@ describe('references sharing one wire hold (decision "References share one wire 
 				const states = await Promise.all(refs.map(async (ref) => statesOf(await ref.state.watch(context))));
 				const watches = await Promise.all(refs.map((ref) => ref.score.watch(context)));
 				const heard: string[] = [];
-				// Taken while granted: an ended reference's members throw when read.
 				const paddles = refs.map((ref) => ref.paddle!);
 				for (const [index, member] of paddles.entries()) {
 					await member.on(({ value }) => void heard.push(`${index}:${value.y}`), context);
@@ -1989,6 +2371,11 @@ describe('references sharing one wire hold (decision "References share one wire 
 				// The host's close closes its links first: running calls see the link drop.
 				const called = terminal === "the host's close" ? "unavailable" : code;
 				expect((await Promise.all(calls)).map((error) => (error as ChordError).code)).toEqual([called, called]);
+				// Their last state stays readable: the replica's value, the last grant and its given member (the same one).
+				expect(refs.map((ref) => [ref.score.value, ref.paddle === paddles[refs.indexOf(ref)]])).toEqual([
+					[0, true],
+					[0, true],
+				]);
 				// Their subscriptions ended: a new one is refused, and nothing more reaches the old listeners.
 				expect(await rejection(paddles[0]!.on(() => {}, context))).toMatchObject({ code });
 				if (!peer.closed) paddle(peer, hold, 2);
@@ -2360,7 +2747,7 @@ describe('references sharing one wire hold (decision "References share one wire 
 			const sibling = b.poke!("B1", context);
 			const refs = await (async () => {
 				const a = client.hold(Panel, {}, context) as unknown as Reference<typeof Panel>;
-				expect(await opened(a.x)).toEqual({ rejected: "x threw" });
+				expect(await opened(a.x)).toEqual({ waiting: "x threw" });
 				const queued = [rejection(a.poke!("A1", context)), rejection(a.poke!("A2", context))];
 				const refs = [new WeakRef(a), new WeakRef(resolveWatchable(a.x)!)];
 				a.release();
@@ -2705,8 +3092,8 @@ describe("a followed member's replica (ERNDL-1242)", () => {
 			expect((await again).value).toEqual(["third"]);
 		});
 
-		it("drops the first follow's fresh failure: the later watch is not rejected", async () => {
-			const { peer, hold, again } = await refollowed();
+		it("drops the first follow's fresh failure: the member still has no outcome, and the later watch opens", async () => {
+			const { peer, hold, again, feed: f } = await refollowed();
 			const error = wireError(new ChordError({ code: "unavailable", message: "old failure" }));
 			peer.send({
 				kind: "state",
@@ -2715,6 +3102,9 @@ describe("a followed member's replica (ERNDL-1242)", () => {
 				],
 			});
 			await delivered();
+			// Dropped (Astra, ERNDL-1797 review round 1: the waiting watch no longer rejects on a failure, so only the
+			// read tells that the stale failure was not taken).
+			expect(() => f.items.value).toThrow(expect.objectContaining({ code: "not_ready" }));
 			peer.send(items(hold, [["r", ["third"]]], 3));
 			expect((await again).value).toEqual(["third"]);
 		});
@@ -2760,12 +3150,13 @@ describe("a followed member's replica (ERNDL-1242)", () => {
 			expect(failures(errors)).toEqual([]);
 		});
 
-		it("a loading while the first watch waits, then a bound that has the member failed: the watch rejects", async () => {
+		it("a loading while the first watch waits, then a bound that has the member failed: the watch waits through the failure and opens at the next value", async () => {
 			const { peer, hold, feed: f } = await feed();
-			const waiting = f.items.watch(context).then(
-				() => "opened",
-				(error: ChordError) => error.message,
-			);
+			let opened = false;
+			const waiting = f.items.watch(context).then((watch) => {
+				opened = true;
+				return watch;
+			});
 			await peer.next("follow");
 			peer.send({ kind: "loading", hold });
 			await delivered();
@@ -2782,11 +3173,15 @@ describe("a followed member's replica (ERNDL-1242)", () => {
 					},
 				],
 			});
-			expect(await waiting).toBe("items failed");
+			await delivered();
+			expect(opened).toBe(false);
+			expect(() => f.items.value).toThrow("items failed");
+			peer.send(items(hold, [["r", ["six"]]]));
+			expect((await waiting).value).toEqual(["six"]);
 		});
 	});
 
-	it("keeps no last value of a failed member once nothing follows it: its next watch rejects with the failure", async () => {
+	it("keeps no last value of a failed member once nothing follows it: its next watch waits for the next value", async () => {
 		const { peer, hold, feed: f } = await feed();
 		const watching = f.items.watch(context);
 		await peer.next("follow");
@@ -2803,12 +3198,19 @@ describe("a followed member's replica (ERNDL-1242)", () => {
 		await delivered();
 		await watch.stop();
 		await peer.next("follow");
-		// ...until nothing follows it: followed again, it has no last value to open a watch at.
-		const again = f.items.watch(context).then(
-			() => "opened",
-			(failure: ChordError) => failure.message,
-		);
-		expect(await again).toBe("items failed");
+		// ...until nothing follows it: followed again, it has no last value to open a watch at, and waits for one.
+		let opened = false;
+		const again = f.items.watch(context).then((next) => {
+			opened = true;
+			return next;
+		});
+		const { n } = await peer.next("follow");
+		await delivered();
+		expect(opened).toBe(false);
+		expect(() => f.items.value).toThrow("items failed");
+		// Its object live again: the bound brings the member's value, and the watch opens at it.
+		peer.send(boundWith(hold, ["b"], n));
+		expect((await again).value).toEqual(["b"]);
 	});
 
 	it("a released reference that watched drops its follows: the other reference's hold sends follow []", async () => {

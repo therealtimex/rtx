@@ -61,8 +61,8 @@ P2_FAKE=1 npm start          # http://127.0.0.1:8788, data in ~/.pi/p2
   another plugin's files (each plugin's script holds its own copy of a file it imports from another plugin):
   `plugin-practices.md`. The TUI launcher still polls `/__p2_tui` (p2's own TUI bundle). There is no Vite,
   source-module server or `index.html`.
-- **Radius Cloud Brain** (`scripts/cloud-bundle.ts`, `.github/workflows/p2-cloud-bundle.yml` after CI passes on main;
-  the R2 bucket `pi-ui` under the commit's full SHA, served by Radius under `/pi/ui/`): a static page built with
+- **Radius Cloud Brain** (`scripts/cloud-bundle.ts`, run by hand; uploaded to the R2 bucket `pi-ui` under the
+  commit's full SHA, served by Radius under `/pi/ui/`): a static page built with
   Chord's builders as a p2 page is (`buildBase`, the plugins' web scripts registered with `registeredSource`,
   `pageBootstrap`), written as one script (the bootstrap, the plugins, the base bundle) and one stylesheet, assets
   under `/pi/ui/<sha>/assets/`. `main.tsx` sees Radius's `data-pi-bootstrap` on `#root`: it connects to its Chord URL
@@ -141,6 +141,10 @@ Use a temporary `P2_DATA_DIR` and a different `PORT` for experiments.
   ones with no viewer, without resubmitting inputs; Durable resumes committed work and browsers reconnect.
   Detached terminals remain running. A crash or startup error is not retried automatically: fix the source,
   inspect Logs, then request another restart. The CLI waits for replacement readiness and reports startup failure.
+  No command has a deadline (a slow start on a loaded machine or a phone is no failure): a reload waits for its
+  result, a restart for the new server's readiness, each until the server answers or exits; Ctrl-C ends the CLI's
+  wait. One reload runs at a time and none during a restart; a restart is always taken: it ends a waiting command
+  (its server exits) and an older restart (which starts nothing), so it stays the way out of a server that hangs.
 - **Supervisor controls:** `kill -USR2 "$P2_DEV_SUPERVISOR_PID"` is still an explicit graceful restart, with an
   owner notice. Stop the supervisor with SIGTERM/SIGINT. The running set is in memory and is lost if the supervisor
   dies. Supervisor/package/dependency/environment changes require relaunching `npm run dev`; a supervisor already
@@ -582,9 +586,10 @@ npm start
   session }`. A list and the write after it run in `EnvManager.withAgent`, one at a time per machine. `Ports` v4 adds
   the owner's `machine`, `machineAdd`, `machineRemove`, `machineSetPublic` (the Ports sheet's section per machine; the
   changes answer with the list, so the sheet's guesses settle on it). An archive records the session in
-  `p2.ports-machine-cleanups`; a routine removes its tagged forwards from every Radius machine and keeps the sessions
-  a machine could not take, throwing (`routine_failed`) so the failure is reported; it runs again at the next archive
-  and at server start. SSH environments and sandboxes still refuse `open`.
+  `p2.ports-machine-cleanups` (in memory), one entry per Radius machine; a routine removes its tagged forwards and keeps
+  the entries a machine could not take, logging the failure instead of throwing (a throwing routine is retried and
+  reported every minute, and a machine removed from Radius never succeeds); they are tried again at the next archive.
+  Entries of machines no longer in `envs.json` are dropped. SSH environments and sandboxes still refuse `open`.
 - `test/p2/ports.test.ts` covers persistence, validation, ownership, fake-provider tool calls, reload, guest denial
   and archive cleanup. `test/p2/radius.test.ts` uses only a disposable localhost fake gateway/relay: remote-owner
   admission and provider access, HTTP credit in both directions, congestion, forwards, redirects, WebSockets,
@@ -824,7 +829,7 @@ locked; anyone else `forbidden`. The Traces view kind (a pane: search by the fir
 a window; traces newest first, more by cursor; one trace as a span tree on its timeline with attributes, events and
 links that open their trace; list or trace on narrow panes, side by side from 620px), also a Settings section (a trace
 a layer of the sheet) and the command "Show traces" (owners). The agent's code-mode tools, namespace `telemetry`
-(`telemetry_find_traces`, `telemetry_get_trace`: `renderTrace` text and the spans, `telemetry_find_metrics`;
+(`telemetry__find_traces`, `telemetry__get_trace`: `renderTrace` text and the spans, `telemetry__find_metrics`;
 `locked: "never"`; deferred: the code-mode section names the namespace only, `describeNamespace("telemetry")` gives
 the declarations, so they take no place from the tools the agent uses all the time). Test: `telemetry-traces.test.ts`. Cost: Chord's (§30): a span per
 call, hold, method, relay and activation; nothing is measured or walked for it. The TUI records nothing. Test:
@@ -1140,7 +1145,9 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
     conversation, selected while that shows (the label's hit area covers the row: the label is not positioned, so its
     `::after` is laid out on the row). Its subagents and one-shot agents (the most recently active first) are below it,
     shown or hidden only by its chevron (`Toggle`, a button after the label; showing a subagent shows them), archived
-    subagents behind an "N archived" row. Its `/tree` branches are not listed (the tree panel has them, docs/tree.md).
+    subagents behind an "N archived" row (their ages and failures are what the worker last read: it reads an archived
+    subagent's newest entry and live document only once it writes entries, and the server keeps the details it has for
+    an archived child reported without them, `ChildStore.report`). Its `/tree` branches are not listed (the tree panel has them, docs/tree.md).
     A rollup's name is a link to its list, its chevron a `Toggle` after it; a collapsed rollup lists nothing ("No
     activity" is for an open one). Rows start and end on the bars' icon line (`--nav-edge`, style.css). An open session
     is selected in one place: where this tab opened it from (per session, in sessionStorage), else the first place it
@@ -1384,7 +1391,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
 - **Elanor** (Earendil's design system): `@earendil-works/elanor-react`, `design-tokens` and `elanor-fonts` from npm
   (`elanor-react` brings `elanor-icons-react`, and Base UI). The repository's `.npmrc` exempts `@earendil-works/*`
   from its two-day `min-release-age`, so a new Elanor release installs at once.
-  `src/web/elanor.css` loads the fonts (Mallos Serif, Commit Mono), the pi brand's tokens and the components' styles,
+  `src/web/elanor.css` loads the fonts (Niphra Sans, Serif and Mono), the pi brand's tokens and the components' styles,
   before `style.css`. Cascade layers: `p2-reset` (p2's element resets in `style.css`), then `elanor` (all of
   Elanor's styles), then p2's unlayered rules. The tokens follow `<html data-color-scheme>`, set with `data-theme`
   (`theme.ts`, and the page's inline script). Fonts are files of the base bundle's assets (`.woff2`, `font/woff2`).
@@ -1682,12 +1689,18 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   build exists (`npm run build:daemon` in `packages/env` builds a debug one).
 - **Search** (`plugins/search`): `SearchIndex` (server local, `search.sqlite`: root/subagent user/assistant text in FTS5 and
   one cursor per conversation; derived, dropped on a schema change; version 2 adds `mentions`, each session's latest
-  message matching a query since a time, for rollups made from code). Each worker's `Indexer` (lifetime "host") runs a task that reads
+  message matching a query since a time, for rollups made from code; 3 `cursors`, a session's in one query). Each worker's `Indexer` (lifetime "host") runs a task that reads
   the server's cursor (`SearchFeed`, worker principals only, session from the principal), scans each root/subagent
   conversation's immutable history after it in pages of 200, and sends them; each call returns once the server
   committed it, and the cursor sent stays put until the last page of a range, so an interrupted scan repeats the
-  range (idempotent by entry ID). It runs at start and after every commit adding entries (Durable
-  `observeCommits`), and retries after an error (server unreachable, reload) from a fresh cursor. The speaker and
+  range (idempotent by entry ID). At start it reads every cursor in one call (`SearchFeed.cursors`, version 3; the
+  provider still serves 2) and each conversation's newest entry ID in one commit of local reads, and catches up only the
+  conversations past their cursors (a session of a thousand archived subagents asked for a thousand cursors and read a
+  thousand entries at every worker start before); then it keeps the cursors itself and, after each commit adding entries (Durable `observeCommits`), catches up only the
+  conversations the commit wrote to (`plugins/search/feeder.ts`; a session with a thousand subagents made every entry cost
+  a server round trip and a read per conversation before). A change of the subagent registry or the main document (a new
+  subagent, a `/tree` branch) reads the conversations again, a new one from the server's cursor; an error (server
+  unreachable, reload) or a lost connection makes the next pass a full one, every cursor read again (`search-feeder.test.ts`). The speaker and
   peer-sender blocks are not indexed. Owner-only `Search.rebuildIndex({ session })` (Pi Mobile's) starts a persisted job on `SearchIndex` (stop the worker, reset its entries, scan from a fresh worker; an archived session's starts without resuming its work and stops again) and answers once it started; `Search.rebuilds` shows it running and why it failed (`rebuild-index.test.ts`). Owner-only `Search.search({ query, archived, sessions })`: sessions whose title or
   cwd contains the query (sidebar order) and up to 41 message hits (literal terms, all required) in the archive scope,
   within `sessions` when given (3; a sidebar list's own sessions, applied before ranking and the limit).
@@ -1788,14 +1801,14 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   laid out per device (tabs, splits, drag and drop; one pane at a time on phones), with an annotation layer (comments,
   removals, drawings on any pane, the transcript included). Selections and annotations go with the person's next
   message (send router `views`, entry kind `p2.view-input`; other plugins add blocks through `MessageContexts`); the
-  agent's code-mode tools `view_list`, `view_open`, `view_close`, `view_arrange`, `view_resolve` (namespace `view`)
+  agent's code-mode tools `view__list`, `view__open`, `view__close`, `view__arrange`, `view__resolve` (namespace `view`)
   open and arrange them. Core: `AppLayout` wraps `main` in the `workbench` slot, the chat's top bar has
   `view-actions`; `ViewKinds` (`{ Pane }`) and `ArtifactKinds` are the web registries. Custom views, view state, the
   library, rooms and view principals were removed on 2026-11-12 (docs/glyph-editor-port.md).
 - **Artifacts** (`plugins/artifacts`, `docs/artifacts.md`): html pages and Markdown documents the agent writes with
   code-mode tools (namespace `artifact`), kept on the server per session (documents and a version table keyed by the
   session's host address, so export, import and delete carry them; clone and fork copy them through `SessionCopied`).
-  `artifact_show` renders the artifact's pane in place in the transcript (mounted only while on screen); views of kind
+  `artifact__show` renders the artifact's pane in place in the transcript (mounted only while on screen); views of kind
   `html` and `md` show one beside the chat; the top bar's counter toggles the side panel listing every `ArtifactKinds`
   item (`SidePanel`, `Route.panel` "artifacts": docked on the right from 700px like a run's activity, which it replaces
   and which replaces it; a sheet on phones), where a row opens the item as a view, or for a read-only guest shows it in
@@ -2150,7 +2163,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   icon, tool and argument, state), opening its detail alone; no wheels (a waiting wheel still stands for a run before
   its first call). `chatItems`' `detail` merges what goes on the wheels into the runs of calls (`wheels` in `model.ts`,
   `WheelEntry`); the summary of a wheel with thinking leads with "Thought". A result its tool shows in place (an
-  artifact `artifact_show` showed, `hasResult` "inline") stays in place at 2, 3 and 4 (between wheels, or after its call's row at 4;
+  artifact `artifact__show` showed, `hasResult` "inline") stays in place at 2, 3 and 4 (between wheels, or after its call's row at 4;
   the wheel after it is the row that waited there); at 1 it joins the results after the answer, drawn in full, so the
   turn keeps its one wheel. `activity-model.test.ts` covers the levels, `ui-detail.test.ts` the transcript and the
   sheet as the setting changes live, and the answer arriving once.
@@ -2162,7 +2175,7 @@ call, hold, method, relay and activation; nothing is measured or walked for it. 
   summary as a function of the count (tools sharing the function count together: write and edit), its `Detail`, the
   calls it made (`nestedCalls`) and how it words repeats of them (`repeated`), a nested call's `CallInput` and
   `CallDetail`, and a `Result` with `hasResult` saying where: after the answer, or inline, right after its call (an
-  artifact `artifact_show` showed; the run of calls splits around it; at detail 1 after the answer). A script's
+  artifact `artifact__show` showed; the run of calls splits around it; at detail 1 after the answer). A script's
   nested calls place their results as top-level calls do (`withResults` in `model.ts`, from the nested call's name,
   arguments and status: it has no result of its own). Writing one:
   `docs/tool-ui.md`. A detail shows everything at once (no
