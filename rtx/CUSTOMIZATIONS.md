@@ -70,6 +70,7 @@ on every launch is a source patch (see `rtx-run-settled` below).
 | The model list's hint does not say "Use /login to add providers" | `packages/coding-agent/src/modes/interactive/components/model-selector.ts` | Fixed text in the component | "the model list hint does not suggest /login" | rtx 1.1.0 (app #3740) |
 | Settings have no "Session share destination" (it only served `/share`) | `packages/coding-agent/src/modes/interactive/components/settings-selector.ts` | Fixed list in the component | "settings have no /share destination" | rtx 1.1.0 (app #3740) |
 | With no usable key, the help says rtx gets its providers from the RealTimeX app, not "Use /login" | `packages/coding-agent/src/core/auth-guidance.ts` | Fixed text | "with no key, the provider help does not suggest /login" | rtx 1.1.0 (app #3740) |
+| A leading `@` in a path given to a file tool (`read`, `edit`, `write`, `ls`, `find`, `grep`) is dropped, unless the path's first name really exists with it, such as a project's `@types` folder. `@/…` is always the path after the `@`. The message itself is not changed, no file is attached, and `bash` commands are not covered | `packages/coding-agent/src/core/tools/path-utils.ts` (`resolveToCwd`, the one place every file tool goes through), with `rtxWithoutCopiedAt` in `customizations.ts`; tests in `packages/coding-agent/test/rtx-copied-at-path.test.ts` (new) | The RealTimeX app names files as `@/absolute/path` in its messages, and some models copy the `@` into the tool call. pi dropped it until 1.8; since 1.11 (upstream #13028) `read` and `edit` fail and `write` reports success for a file under `<cwd>/@/`. An extension would have to replace every file tool | "a file tool given @/absolute/path uses the real file, for read, edit and write"; "a file tool given @folder/file finds folder/file"; "a file tool still reaches a real folder named @types" | rtx 1.3.0 (app #4204) |
 
 ## What the app relies on from upstream
 
@@ -104,7 +105,9 @@ needs a change in the app as well, so check each against the upstream changelog.
 - **`trust.json`** in the agent folder for project-trust decisions (the app links it per account).
 - **Command-line options**: `--provider`, `--model`, `--session <path>` (new session at a path the
   app names), `--session-id <id>` (resume by the header id, looked up in
-  `RTX_CODING_AGENT_SESSION_DIR`), `-p`, `--version`, `--`.
+  `RTX_CODING_AGENT_SESSION_DIR`), `-p`, `--version`, `--`. After `--`, a word that starts with
+  `@` is still a file to attach, so the app puts a space before an opening message that starts with `@`
+  (app #4204).
 - **The session file**: JSON lines; a header `{ type: "session", id, cwd, … }`; `message` entries
   with `message.role`, `message.content[]` blocks (`text`) and `message.stopReason` (`stop` and
   `length` end a turn, `error` fails it); `custom` entries with `customType` and `data`.

@@ -1,5 +1,6 @@
 import { constants, lstatSync } from "node:fs";
 import { access, lstat } from "node:fs/promises";
+import { RTX_CUSTOMIZATIONS, rtxWithoutCopiedAt } from "../../rtx/customizations.ts";
 import { normalizePath, resolvePath } from "../../utils/paths.ts";
 
 export async function pathExists(filePath: string): Promise<boolean> {
@@ -21,7 +22,8 @@ export function expandPath(filePath: string): string {
  * Handles ~ expansion and absolute paths.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolvePath(filePath, cwd);
+	// RealTimeX (rtx/CUSTOMIZATIONS.md): a leading @ copied from the prompt is not part of the path.
+	return resolvePath(RTX_CUSTOMIZATIONS ? rtxWithoutCopiedAt(filePath, cwd) : filePath, cwd);
 }
 
 /** One spelling of a path a tool was given, and where it places. */
